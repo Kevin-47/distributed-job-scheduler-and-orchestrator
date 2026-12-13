@@ -125,8 +125,8 @@ func GenerateAPIKey(id, workspaceID string, scopes ...Permission) (plaintext str
 	}
 
 	raw := make([]byte, 32)
-	if _, err := rand.Read(raw); err != nil {
-		return "", APIKey{}, fmt.Errorf("generate api key entropy: %w", err)
+	if _, randErr := rand.Read(raw); randErr != nil {
+		return "", APIKey{}, fmt.Errorf("generate api key entropy: %w", randErr)
 	}
 
 	token := hex.EncodeToString(raw)

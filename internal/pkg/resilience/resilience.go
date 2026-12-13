@@ -54,7 +54,7 @@ func PlanPrune(snapshots []Snapshot, policy RetentionPolicy, now time.Time) []st
 		return nil
 	}
 
-	var prune []string
+	prune := make([]string, 0, len(verified)-policy.KeepCount)
 	for _, snap := range verified[policy.KeepCount:] {
 		if now.Sub(snap.CreatedAt) >= policy.MinAge {
 			prune = append(prune, snap.ID)

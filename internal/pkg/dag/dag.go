@@ -80,8 +80,8 @@ func TopologicalOrder(steps []Step) ([]string, error) {
 		if _, exists := inDegree[step.ID]; !exists {
 			inDegree[step.ID] = 0
 		}
-		if err := registerDependencies(step, stepMap, inDegree, dependents); err != nil {
-			return nil, err
+		if regErr := registerDependencies(step, stepMap, inDegree, dependents); regErr != nil {
+			return nil, regErr
 		}
 	}
 
@@ -118,9 +118,9 @@ func TopologicalOrder(steps []Step) ([]string, error) {
 // ReadySteps returns the sorted IDs of pending steps whose upstream
 // dependencies are all terminal and satisfied, along with pending steps that
 // should be marked skipped because an upstream condition can never be met.
-func ReadySteps(steps []Step, states map[string]StepStatus) (ready []string, skipped []string, err error) {
-	if err := Validate(steps); err != nil {
-		return nil, nil, err
+func ReadySteps(steps []Step, states map[string]StepStatus) (ready, skipped []string, err error) {
+	if valErr := Validate(steps); valErr != nil {
+		return nil, nil, valErr
 	}
 
 	for _, step := range steps {
@@ -194,7 +194,7 @@ func validCondition(c Condition) bool {
 	}
 }
 
-func evaluateDependencies(deps []Dependency, states map[string]StepStatus) (allTerminal bool, shouldSkip bool) {
+func evaluateDependencies(deps []Dependency, states map[string]StepStatus) (allTerminal, shouldSkip bool) {
 	allTerminal = true
 	for _, dep := range deps {
 		st := states[dep.StepID]

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -62,8 +63,10 @@ func (w *WebhookChannel) Kind() ChannelKind {
 // Send marshals event, signs it with HMAC-SHA256 when Secret is non-empty,
 // and posts it to Endpoint.
 func (w *WebhookChannel) Send(ctx context.Context, event Event) error {
-	if strings.TrimSpace(w.Endpoint) == "" {
-		return errors.New("webhook endpoint is required")
+	endpoint := strings.TrimSpace(w.Endpoint)
+	parsed, err := url.ParseRequestURI(endpoint)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("webhook endpoint must be a valid http or https URL")
 	}
 
 	body, err := json.Marshal(event)
@@ -71,7 +74,7 @@ func (w *WebhookChannel) Send(ctx context.Context, event Event) error {
 		return fmt.Errorf("marshal alert event: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.Endpoint, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("create webhook request: %w", err)
 	}
@@ -85,6 +88,7 @@ func (w *WebhookChannel) Send(ctx context.Context, event Event) error {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
 
+	//nolint:gosec // Endpoint is an operator-configured webhook URL validated as http/https above.
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("deliver webhook alert: %w", err)

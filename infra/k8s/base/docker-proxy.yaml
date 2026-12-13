@@ -1,0 +1,529 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docker-proxy-config
+data:
+  haproxy.cfg: |
+    global
+      log stdout format raw daemon
+      maxconn 4000
+
+    defaults
+      mode http
+      log global
+      option httplog
+      option dontlognull
+      option http-server-close
+      option redispatch
+      retries 3
+      timeout http-request 10s
+      timeout queue 1m
+      timeout connect 10s
+      timeout client 10m
+      timeout server 10m
+      timeout http-keep-alive 10s
+      timeout check 10s
+      maxconn 3000
+
+    backend dockerbackend
+      server dockersocket /var/run/docker.sock
+
+    backend dockermutations
+      # A lost Create/Start reply must never trigger an accepted mutation replay.
+      retries 0
+      no option redispatch
+      server dockersocket /var/run/docker.sock
+
+    frontend dockerfrontend
+      bind :2376 ssl crt /certs/docker-proxy/server.pem ca-file /certs/docker-proxy/ca.crt verify required
+
+      # Only trusted workers receive this generated token. Keeping it out of
+      # the registered endpoint also prevents accidental disclosure in jobs.
+      # mTLS is the primary authentication; the token remains as a second factor.
+      acl authorized req.hdr(X-Chronoverse-Docker-Proxy-Token) -m str "${DOCKER_PROXY_TOKEN}"
+      http-request deny unless authorized
+
+      # mTLS authenticates the dedicated issuer; exact certificate identities
+      # authorize the minimum Docker API surface needed by each service role.
+      acl known_client ssl_c_s_dn(CN) -m str docker-proxy-client-runtime-agent docker-proxy-client-workflow-worker docker-proxy-client-execution-worker
+      acl image_client ssl_c_s_dn(CN) -m str docker-proxy-client-workflow-worker docker-proxy-client-execution-worker
+      acl cleanup_client ssl_c_s_dn(CN) -m str docker-proxy-client-workflow-worker docker-proxy-client-execution-worker
+      acl execution_client ssl_c_s_dn(CN) -m str docker-proxy-client-execution-worker
+      http-request deny unless known_client
+
+      # Exact method-and-path allowlist for Docker calls used by Chronoverse.
+      # In particular, NETWORKS does not grant /networks/*/(dis)connect.
+      acl read_method method GET HEAD
+      acl post_method method POST
+      acl delete_method method DELETE
+      acl ping_or_version path,url_dec -m reg -i ^(/v[0-9.]+)?/((_ping)|(version))/?$
+      acl daemon_info path,url_dec -m reg -i ^(/v[0-9.]+)?/info/?$
+      acl image_inspect path,url_dec -m reg -i ^(/v[0-9.]+)?/images/.+/json/?$
+      acl image_create path,url_dec -m reg -i ^(/v[0-9.]+)?/images/create/?$
+      acl container_inspect path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/json/?$
+      acl container_logs path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/logs/?$
+      acl container_create path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/create/?$
+      acl container_start path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/start/?$
+      acl container_stop path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/stop/?$
+      acl container_wait path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/wait/?$
+      acl container_delete path,url_dec -m reg -i ^(/v[0-9.]+)?/containers/[a-zA-Z0-9_.-]+/?$
+      acl network_inspect path,url_dec -m reg -i ^(/v[0-9.]+)?/networks/[a-zA-Z0-9_.-]+/?$
+      acl network_create path,url_dec -m reg -i ^(/v[0-9.]+)?/networks/create/?$
+
+      http-request allow if known_client read_method ping_or_version
+      http-request allow if cleanup_client read_method daemon_info
+      http-request allow if image_client read_method image_inspect
+      http-request allow if image_client post_method image_create
+      http-request allow if execution_client read_method container_inspect
+      http-request allow if cleanup_client read_method container_logs
+      http-request allow if execution_client post_method container_create
+      http-request allow if execution_client post_method container_start
+      http-request allow if cleanup_client post_method container_stop
+      http-request allow if execution_client post_method container_wait
+      http-request allow if cleanup_client delete_method container_delete
+      http-request allow if execution_client read_method network_inspect
+      http-request allow if execution_client post_method network_create
+      http-request deny
+
+      use_backend dockermutations if execution_client post_method container_create
+      use_backend dockermutations if execution_client post_method container_start
+      default_backend dockerbackend
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: docker-proxy
+  labels:
+    app.kubernetes.io/name: docker-proxy
+    app.kubernetes.io/component: proxy
+    chronoverse.io/client-certs: "true"
+    chronoverse.io/datastore-client: "true"
+    chronoverse.io/postgres-client: "true"
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: docker-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: docker-proxy
+        app.kubernetes.io/component: proxy
+        chronoverse.io/datastore-client: "true"
+        chronoverse.io/postgres-client: "true"
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
+      - key: node-role.kubernetes.io/master
+        operator: Exists
+        effect: NoSchedule
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: chronoverse.io/docker-workloads
+                operator: In
+                values: ["true"]
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+      - name: docker-proxy
+        image: haproxy:3.4.7-alpine3.24
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-ec"]
+        args:
+        - |
+          test -n "${DOCKER_PROXY_TOKEN}"
+          exec haproxy -W -db -f /etc/docker-proxy/haproxy.cfg
+        ports:
+        - name: docker
+          containerPort: 2376
+          protocol: TCP
+        env:
+        - name: DOCKER_PROXY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: docker-proxy-auth
+              key: DOCKER_PROXY_TOKEN
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        volumeMounts:
+        - name: docker-socket
+          mountPath: /var/run/docker.sock
+        - name: docker-proxy-config
+          mountPath: /etc/docker-proxy
+          readOnly: true
+        - name: docker-proxy-server-certs
+          mountPath: /certs/docker-proxy
+          readOnly: true
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+      - name: runtime-agent
+        image: ghcr.io/hitesh22rana/chronoverse/runtime-agent:latest
+        imagePullPolicy: Always
+        envFrom:
+        - configMapRef:
+            name: postgres-connection-config
+        - secretRef:
+            name: postgres-app-secret
+        - configMapRef:
+            name: observability-config
+        - configMapRef:
+            name: runtime-agent-config
+        env:
+        - name: DOCKER_PROXY_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: docker-proxy-auth
+              key: DOCKER_PROXY_TOKEN
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: NODE_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.hostIP
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: RUNTIME_AGENT_ID
+          value: $(NODE_NAME)
+        - name: RUNTIME_AGENT_NODE_NAME
+          value: $(NODE_NAME)
+        - name: DOCKER_HOST
+          value: tcp://127.0.0.1:2376
+        - name: RUNTIME_AGENT_DOCKER_HEALTH_ENDPOINT
+          value: tcp://127.0.0.1:2376
+        - name: RUNTIME_AGENT_DOCKER_ADVERTISE_HOST
+          value: $(NODE_IP)
+        - name: RUNTIME_AGENT_DOCKER_ADVERTISE_PORT
+          value: "2376"
+        - name: DOCKER_PROXY_TLS_CA_FILE
+          value: /docker-proxy-certs/ca.crt
+        - name: DOCKER_PROXY_TLS_CERT_FILE
+          value: /docker-proxy-certs/client.crt
+        - name: DOCKER_PROXY_TLS_KEY_FILE
+          value: /docker-proxy-certs/client.key
+        - name: DOCKER_PROXY_TLS_SERVER_NAME
+          value: docker-proxy
+        - name: RUNTIME_AGENT_FIREWALL_READY_FILE
+          value: /firewall/ready
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            cpu: 200m
+            memory: 256Mi
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 100
+          runAsGroup: 101
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+        - name: docker-proxy-runtime-client-certs
+          mountPath: /docker-proxy-certs
+          readOnly: true
+        - name: firewall-state
+          mountPath: /firewall
+          readOnly: true
+      # Firewall sidecar: workload containers aren't pods, so NetworkPolicies
+      # can't select them. Shares the pod's host netns (only this container
+      # gets NET_ADMIN/NET_RAW). Kept last: local overlay pins containers/1.
+      - name: workload-firewall
+        # Plain alpine, tools installed at boot (no image to build); the loop
+        # re-applies and refreshes the registration gate marker.
+        image: alpine:3.24.2
+        imagePullPolicy: IfNotPresent
+        command: ["/bin/sh", "-c", "while true; do /apply/apply.sh; sleep 60; done"]
+        env:
+        - name: WORKLOAD_SUBNET
+          value: 198.18.247.0/24
+        - name: WORKLOAD_BRIDGE_IF
+          value: chronoverse-br
+        # Extra non-RFC1918 cluster ranges.
+        - name: CLUSTER_CIDRS
+          value: ""
+        - name: READY_FILE
+          value: /firewall/ready
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 100m
+            memory: 128Mi
+        # Jumps + terminal rules: proves a complete apply.
+        readinessProbe:
+          exec:
+            command: ["/bin/sh", "/apply/probe.sh"]
+          periodSeconds: 60
+        livenessProbe:
+          exec:
+            command: ["/bin/sh", "/apply/probe.sh"]
+          periodSeconds: 60
+        securityContext:
+          runAsUser: 0
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            add: ["NET_ADMIN", "NET_RAW"]
+        volumeMounts:
+        - name: firewall-script
+          mountPath: /apply
+          readOnly: true
+        - name: firewall-state
+          mountPath: /firewall
+      volumes:
+      - name: docker-socket
+        hostPath:
+          path: /var/run/docker.sock
+          type: Socket
+      - name: docker-proxy-config
+        configMap:
+          name: docker-proxy-config
+      # The root proxy receives only the server identity. The runtime-agent
+      # receives only its client identity, with group-readable files for its
+      # non-root UID/GID. Neither container can read the other's private key.
+      - name: docker-proxy-server-certs
+        projected:
+          defaultMode: 0400
+          sources:
+          - secret:
+              name: docker-proxy-ca
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - secret:
+              name: docker-proxy-server
+              items:
+              - key: server.pem
+                path: server.pem
+      - name: docker-proxy-runtime-client-certs
+        projected:
+          defaultMode: 0440
+          sources:
+          - secret:
+              name: docker-proxy-ca
+              items:
+              - key: ca.crt
+                path: ca.crt
+          - secret:
+              name: docker-proxy-client-runtime-agent
+              items:
+              - key: tls.crt
+                path: client.crt
+              - key: tls.key
+                path: client.key
+      - name: certs
+        projected:
+          defaultMode: 0440
+          sources:
+          - secret:
+              name: chronoverse-ca
+              items:
+              - key: ca.crt
+                path: ca/ca.crt
+          - secret:
+              name: chronoverse-client-tls
+              items:
+              - key: tls.crt
+                path: clients/client.crt
+              - key: tls.key
+                path: clients/client.key
+      # Appended last: the local overlay guards volumes/4 (certs) by index.
+      - name: firewall-script
+        configMap:
+          name: workload-firewall-script
+          defaultMode: 0555
+      - name: firewall-state
+        emptyDir: {}
+
+---
+# Mirrored from compose/firewall/ — keep in sync.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: workload-firewall-script
+data:
+  apply.sh: |
+    #!/bin/sh
+    # Isolates the workload bridge (default 198.18.247.0/24): internet open,
+    # host/private/metadata/cluster unreachable. Idempotent: rules are checked
+    # before adding, never flushed — no unprotected window on re-apply.
+    # Mirrored into the workload-firewall-script ConfigMap — keep in sync.
+    #
+    # Two hooks: DOCKER-USER sees only *forwarded* traffic; host-terminating
+    # connections (incl. the gateway) traverse INPUT. Jumps link last.
+    #
+    # Workload-source rules match the bridge interface (-i): v6 sources are shared
+    # link-local space, and -i survives subnet reuse. The name is fixed at creation
+    # (resolving it here would deadlock fresh installs). Interface-free rules are
+    # verdict-identical either way, so probes stay host-agnostic.
+    #
+    # Backend: Docker uses nftables or xtables-legacy (invisible to each other).
+    # Detect the view holding DOCKER-USER once; probes check the same way.
+    #
+    # Host netns + NET_ADMIN (socket proxy can't program rules); plain alpine +
+    # runtime install, so registry access is required on (re)create.
+    set -eu
+
+    SUBNET="${WORKLOAD_SUBNET:?set WORKLOAD_SUBNET (must match EXECUTION_WORKER_WORKLOAD_SUBNET)}"
+    BRIDGE_IF="${WORKLOAD_BRIDGE_IF:-chronoverse-br}"
+    EXTRA_CIDRS="${CLUSTER_CIDRS:-}"
+    READY_FILE="${READY_FILE:-}"
+    CHAIN="CHRONOVERSE-WORKLOAD"
+    CHAIN_IN="CHRONOVERSE-WORKLOAD-IN"
+
+    apk add --no-cache iptables ip6tables
+    apk add --no-cache iptables-legacy 2>/dev/null || true
+
+    # Prints the binary seeing DOCKER-USER, or nothing.
+    pick_backend() {
+        if "$1" -n -L DOCKER-USER >/dev/null 2>&1; then
+            echo "$1"
+        elif command -v "$2" >/dev/null 2>&1 && "$2" -n -L DOCKER-USER >/dev/null 2>&1; then
+            echo "$2"
+        fi
+    }
+
+    IPT="$(pick_backend iptables iptables-legacy)"
+    [ -n "$IPT" ] || { echo "workload-firewall: no DOCKER-USER chain in any backend" >&2; exit 1; }
+    # No ip6tables-legacy exists: v6 is nft-only, skipped when invisible.
+    IP6T=""
+    if command -v ip6tables >/dev/null 2>&1 && ip6tables -n -L DOCKER-USER >/dev/null 2>&1; then
+        IP6T="ip6tables"
+    fi
+
+    # Add-if-missing: never flush, so a re-apply cannot open a window.
+    rule() { b="$1"; shift; "$b" -C "$CHAIN" "$@" 2>/dev/null || "$b" -A "$CHAIN" "$@"; }
+    rule_in() { b="$1"; shift; "$b" -C "$CHAIN_IN" "$@" 2>/dev/null || "$b" -A "$CHAIN_IN" "$@"; }
+    # rule_in_at inserts (positionally) instead of appending, for allows that must
+    # stay ahead of the terminal DROP without ever deleting it.
+    rule_in_at() { b="$1"; pos="$2"; shift 2; "$b" -C "$CHAIN_IN" "$@" 2>/dev/null || "$b" -I "$CHAIN_IN" "$pos" "$@"; }
+    rule6() { "$IP6T" -C "${CHAIN}6" "$@" 2>/dev/null || "$IP6T" -A "${CHAIN}6" "$@"; }
+    rule6_in() { "$IP6T" -C "${CHAIN_IN}6" "$@" 2>/dev/null || "$IP6T" -A "${CHAIN_IN}6" "$@"; }
+    ensure_chain() { "$IPT" -n -L "$1" >/dev/null 2>&1 || "$IPT" -N "$1"; }
+    ensure_chain6() { "$IP6T" -n -L "$1" >/dev/null 2>&1 || "$IP6T" -N "$1"; }
+
+    ensure_chain "$CHAIN"
+    ensure_chain "$CHAIN_IN"
+
+    # Deny-before-allow: drop terminal + DNS accepts first so added ranges can't
+    # land after an allow, then re-add in order (removal only fails closed).
+    "$IPT" -D "$CHAIN" -s "$SUBNET" -i "$BRIDGE_IF" -j ACCEPT 2>/dev/null || true
+    "$IPT" -D "$CHAIN" -s "$SUBNET" -i "$BRIDGE_IF" -p udp --dport 53 -j ACCEPT 2>/dev/null || true
+    "$IPT" -D "$CHAIN" -s "$SUBNET" -i "$BRIDGE_IF" -p tcp --dport 53 -j ACCEPT 2>/dev/null || true
+
+    # Forwarded path: replies, infra drops, then DNS.
+    # ESTABLISHED is interface-scoped: our chains precede operator rules, so an
+    # unscoped accept would shield unrelated established flows from them.
+    rule "$IPT" -i "$BRIDGE_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    # Own subnet as dst covers the gateway (.1) and peers.
+    # Special-use destinations can expose platform services outside RFC 1918.
+    for cidr in "$SUBNET" 0.0.0.0/8 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 \
+        100.64.0.0/10 169.254.0.0/16 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 \
+        198.18.0.0/15 198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4; do
+        rule "$IPT" -i "$BRIDGE_IF" -s "$SUBNET" -d "$cidr" -j DROP
+    done
+    # Extra cluster ranges come from the environment.
+    for cidr in $EXTRA_CIDRS; do
+        rule "$IPT" -i "$BRIDGE_IF" -s "$SUBNET" -d "$cidr" -j DROP
+    done
+    # DNS after drops: infra resolvers unreachable, public DNS works.
+    rule "$IPT" -i "$BRIDGE_IF" -s "$SUBNET" -p udp --dport 53 -j ACCEPT
+    rule "$IPT" -i "$BRIDGE_IF" -s "$SUBNET" -p tcp --dport 53 -j ACCEPT
+    # No new inbound (no published ports); last rule proves a complete apply.
+    rule "$IPT" -d "$SUBNET" -m conntrack --ctstate NEW -j DROP
+    rule "$IPT" -s "$SUBNET" -i "$BRIDGE_IF" -j ACCEPT
+
+    # Host-input path: the host initiates nothing here; allow replies, drop new.
+    # Plus host port 53 (nothing else): lets direct-to-gateway queries resolve on
+    # setups bypassing 127.0.0.11, without exposing any other host service.
+    # Unlike the forwarded path, the terminal DROP is never deleted here: DNS goes
+    # in positionally ahead of it, so re-apply has no fail-open window at all.
+    rule_in "$IPT" -i "$BRIDGE_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    rule_in_at "$IPT" 2 -i "$BRIDGE_IF" -s "$SUBNET" -p udp --dport 53 -j ACCEPT
+    rule_in_at "$IPT" 2 -i "$BRIDGE_IF" -s "$SUBNET" -p tcp --dport 53 -j ACCEPT
+    rule_in "$IPT" -s "$SUBNET" -m conntrack --ctstate NEW -j DROP
+
+    # IPv6: link-local sources are shared, hence -i; no ACCEPT (RETURN to Docker).
+    # Skipped on IPv4-only hosts: no DOCKER-USER chain means no v6 forwarding to
+    # protect; linking into it would abort the whole apply under set -eu.
+    if [ -n "$IP6T" ]; then
+        ensure_chain6 "${CHAIN}6"
+        ensure_chain6 "${CHAIN_IN}6"
+        rule6 -i "$BRIDGE_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        for cidr in ::1/128 fe80::/10 fc00::/7 ff00::/8; do
+            rule6 -i "$BRIDGE_IF" -s fe80::/10 -d "$cidr" -j DROP
+        done
+        # No v6 DNS carve-out: it leaves over IPv4.
+        rule6_in -i "$BRIDGE_IF" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        for cidr in fe80::/10 fc00::/7; do
+            rule6_in -i "$BRIDGE_IF" -s "$cidr" -m conntrack --ctstate NEW -j DROP
+        done
+        "$IP6T" -C INPUT -j "${CHAIN_IN}6" 2>/dev/null || "$IP6T" -I INPUT -j "${CHAIN_IN}6"
+        "$IP6T" -C DOCKER-USER -j "${CHAIN}6" 2>/dev/null || "$IP6T" -I DOCKER-USER -j "${CHAIN}6"
+    fi
+
+    # Link jumps last: no empty-chain window.
+    "$IPT" -C INPUT -j "$CHAIN_IN" 2>/dev/null || "$IPT" -I INPUT -j "$CHAIN_IN"
+    "$IPT" -C DOCKER-USER -j "$CHAIN" 2>/dev/null || "$IPT" -I DOCKER-USER -j "$CHAIN"
+
+    if [ -n "$READY_FILE" ]; then
+        touch "$READY_FILE"
+    fi
+    echo "workload-firewall: enforced for $SUBNET"
+  probe.sh: |
+    #!/bin/sh
+    # Health probe: the exact installed rules must exist in Docker's backend view
+    # (nft or legacy — invisible to each other).
+    set -eu
+
+    SUBNET="${WORKLOAD_SUBNET:?set WORKLOAD_SUBNET}"
+    IF="${WORKLOAD_BRIDGE_IF:-chronoverse-br}"
+    CHAIN="CHRONOVERSE-WORKLOAD"
+    CHAIN_IN="CHRONOVERSE-WORKLOAD-IN"
+
+    healthy() {
+        "$1" -C DOCKER-USER -j "$CHAIN" 2>/dev/null \
+        && "$1" -C "$CHAIN" -s "$SUBNET" -i "$IF" -j ACCEPT 2>/dev/null \
+        && "$1" -C INPUT -j "$CHAIN_IN" 2>/dev/null \
+        && "$1" -C "$CHAIN_IN" -s "$SUBNET" -m conntrack --ctstate NEW -j DROP 2>/dev/null
+    }
+
+    for ipt in iptables iptables-legacy; do
+        command -v "$ipt" >/dev/null 2>&1 || continue
+        if healthy "$ipt"; then
+            exit 0
+        fi
+    done
+    exit 1

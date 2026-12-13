@@ -1,0 +1,59 @@
+# Development environment
+
+## Start
+
+```bash
+scripts/compose/init-env.sh
+scripts/compose/up.sh
+```
+
+Compose automatically reloads the gitignored `.env` file for later commands and restarts. Preserve it while existing encrypted sessions must remain valid.
+
+The development stack starts one `runtime-agent` named `local-docker` beside `docker-proxy`. Container job claims use that registered runtime endpoint, so the same runtime ownership path is exercised locally even though there is only one Docker daemon.
+
+## Exposed ports
+
+| Component | Port |
+| --- | ---: |
+| Dashboard | `3001` |
+| API | `8080` |
+| LGTM Grafana | Not published by default (`compose.grafana.yaml` → `127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000` or `kubectl -n chronoverse port-forward svc/lgtm 3000:3000`) |
+| OTLP gRPC | `4317` |
+| PostgreSQL | `5432` |
+| ClickHouse TLS | `9440` |
+| Redis TLS | `6379` |
+| Meilisearch HTTPS | `7700` |
+| Kafka SSL | `9094` (broker), `9093` (controller) |
+| gRPC services | `50051`–`50055` |
+
+## Inspect
+
+```bash
+docker compose -f compose.dev.yaml ps
+docker compose -f compose.dev.yaml logs -f server
+docker compose -f compose.dev.yaml logs -f execution-worker
+docker compose -f compose.dev.yaml logs -f runtime-agent
+```
+
+## Rebuild one service
+
+```bash
+docker compose -f compose.dev.yaml up -d --build jobs-service
+```
+
+Changes to the shared Docker client package require rebuilding all three
+consumers so endpoint configuration, mTLS, and certificate reload behavior stay in
+sync:
+
+```bash
+docker compose -f compose.dev.yaml build runtime-agent workflow-worker execution-worker
+docker compose -f compose.dev.yaml up -d --no-deps --force-recreate runtime-agent workflow-worker execution-worker
+```
+
+## Reset local state
+
+```bash
+docker compose -f compose.dev.yaml down -v
+```
+
+This removes databases, Kafka data, and generated certificate volumes. Use it only for an intentional clean reset.

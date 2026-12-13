@@ -1,0 +1,82 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+
+	_ "github.com/KimMachineGun/automemlimit"
+	_ "go.uber.org/automaxprocs"
+	"go.uber.org/zap"
+
+	"github.com/hitesh22rana/chronoverse/internal/app/analyticsprocessor"
+	"github.com/hitesh22rana/chronoverse/internal/config"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/kafka"
+	loggerpkg "github.com/hitesh22rana/chronoverse/internal/pkg/logger"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/postgres"
+	svcpkg "github.com/hitesh22rana/chronoverse/internal/pkg/svc"
+	analyticsprocessorrepo "github.com/hitesh22rana/chronoverse/internal/repository/analyticsprocessor"
+	analyticsprocessorsvc "github.com/hitesh22rana/chronoverse/internal/service/analyticsprocessor"
+)
+
+const (
+	ExitOk = iota
+	ExitError
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	ctx, cancel := svcpkg.Init()
+	defer cancel()
+
+	cfg, err := config.InitAnalyticsProcessorConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+
+	pdb, err := postgres.New(ctx, cfg.Postgres.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer pdb.Close()
+
+	kafkaLifecycle := kafka.NewPartitionLifecycle()
+	kfk, err := kafka.New(ctx, cfg.Kafka.ClientConfig(),
+		kafka.WithConsumerGroup(cfg.Kafka.ConsumerGroup),
+		kafka.WithConsumeTopics(kafka.TopicAnalytics),
+		kafka.WithDisableAutoCommit(),
+		kafka.WithPartitionLifecycle(kafkaLifecycle),
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer kfk.Close()
+
+	repo := analyticsprocessorrepo.New(pdb, kfk, kafkaLifecycle)
+	svc := analyticsprocessorsvc.New(repo)
+	app := analyticsprocessor.New(ctx, &analyticsprocessor.Config{
+		CleanupEnabled:           cfg.AnalyticsProcessorConfig.CleanupEnabled,
+		CleanupInterval:          cfg.AnalyticsProcessorConfig.CleanupInterval,
+		CleanupBatchSize:         cfg.AnalyticsProcessorConfig.CleanupBatchSize,
+		ProcessedEventsRetention: cfg.AnalyticsProcessorConfig.ProcessedEventsRetention,
+	}, svc)
+
+	loggerpkg.FromContext(ctx).Info(
+		"starting job",
+		loggerpkg.TraceContext(ctx),
+		zap.String("name", svcpkg.Info().GetName()),
+		zap.String("version", svcpkg.Info().GetVersion()),
+		zap.String("environment", cfg.Environment.Env),
+		zap.Int("gomaxprocs", runtime.GOMAXPROCS(0)),
+		zap.Int64("gomemlimit", debug.SetMemoryLimit(-1)),
+	)
+
+	return svcpkg.WorkerExitCode(ctx, app.Run(ctx), os.Stderr)
+}

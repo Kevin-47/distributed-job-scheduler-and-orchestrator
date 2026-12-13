@@ -1,0 +1,1434 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+MODE=""
+NAMESPACE="chronoverse"
+CONTEXT=""
+DRY_RUN=false
+SKIP_APPLY=false
+CREATE_KIND=false
+STORAGE_CLASS=""
+REALIP_CIDRS=""
+RUNTIME_NODE_CIDRS="${RUNTIME_NODE_CIDRS:-}"
+ALLOW_REALIP_SNAPSHOT=false
+ROTATE_DOCKER_PROXY_CERTS=false
+INGRESS_NGINX_AVAILABLE=false
+CHRONOVERSE_IMAGE_TAG="${CHRONOVERSE_IMAGE_TAG:-latest}"
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/k8s/setup.sh [options]
+
+Options:
+  --mode local|production       Deployment strategy.
+  --context <name>              kubectl context to use.
+  --dry-run                     Validate and print dry-run apply output.
+  --skip-apply                  Bootstrap prerequisites but do not apply manifests.
+  --storage-class <name>        Production StorageClass override.
+  --realip-cidrs <list>         Production client-IP trust ranges for nginx
+                                 rate limiting (comma/space separated). Overrides
+                                 pod-CIDR auto-detection.
+  --allow-realip-snapshot       Allow pod-network real-IP trust to be derived from
+                                 the current node pod-CIDR snapshot. Use only for
+                                 static clusters; scalable production should use
+                                 --realip-cidrs with the cluster's pod range
+                                 (e.g. --cluster-cidr) so new nodes remain trusted.
+  --runtime-node-cidrs <list>   Source CIDRs allowed to reach PgBouncer and LGTM
+                                 from host-network runtime-agent traffic
+                                 (comma/space separated). Include node and CNI
+                                 pod CIDRs; pass stable ranges for scale-out.
+                                 Local mode defaults to current node InternalIPs
+                                 as /32 (/128 for IPv6), but pod CIDRs still
+                                 need to be supplied when the CNI uses them.
+  --create-kind                 Create the local kind cluster before applying local.
+  --rotate-docker-proxy-certs  After a successful apply, rotate the existing
+                                Docker proxy PKI with overlapping CA trust.
+  CHRONOVERSE_IMAGE_TAG       Image tag for Chronoverse workloads (default: latest).
+  -h, --help                    Show this help.
+EOF
+}
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+info() {
+  echo "==> $*"
+}
+
+warn() {
+  echo "warning: $*" >&2
+}
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "$1 is required"
+}
+
+is_tty() {
+  [ -t 0 ]
+}
+
+kubectl_cmd() {
+  if [ -n "$CONTEXT" ]; then
+    kubectl --context "$CONTEXT" "$@"
+  else
+    kubectl "$@"
+  fi
+}
+
+confirm() {
+  local prompt="$1"
+  local answer=""
+  read -r -p "$prompt [y/N] " answer
+  case "$answer" in
+    y|Y|yes|YES) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --mode)
+      MODE="${2:-}"
+      shift 2
+      ;;
+    --context)
+      CONTEXT="${2:-}"
+      shift 2
+      ;;
+    --dry-run)
+      DRY_RUN=true
+      shift
+      ;;
+    --skip-apply)
+      SKIP_APPLY=true
+      shift
+      ;;
+    --storage-class)
+      STORAGE_CLASS="${2:-}"
+      shift 2
+      ;;
+    --realip-cidrs)
+      REALIP_CIDRS="${2:-}"
+      shift 2
+      ;;
+    --runtime-node-cidrs)
+      RUNTIME_NODE_CIDRS="${2:-}"
+      shift 2
+      ;;
+    --allow-realip-snapshot)
+      ALLOW_REALIP_SNAPSHOT=true
+      shift
+      ;;
+    --create-kind)
+      CREATE_KIND=true
+      shift
+      ;;
+    --rotate-docker-proxy-certs)
+      ROTATE_DOCKER_PROXY_CERTS=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown option: $1"
+      ;;
+  esac
+done
+
+select_mode() {
+  cat <<'EOF'
+Choose a Kubernetes deployment strategy:
+
+1) local
+   Single-node, self-contained Kubernetes validation. Best for kind/minikube and
+   development checks. Uses in-cluster infra, hostPath storage, one replica per
+   app, and generated local bootstrap material.
+
+2) production
+   Self-hosted Chronoverse on your Kubernetes infrastructure. Uses in-cluster
+   PostgreSQL, Redis, Kafka, ClickHouse, Meilisearch, runtime-agent, workers,
+   HPAs, Kubernetes Secrets, and production storage.
+EOF
+  local choice=""
+  read -r -p "Select mode [local/production]: " choice
+  case "$choice" in
+    local|1) MODE="local" ;;
+    production|2) MODE="production" ;;
+    *) die "mode must be local or production" ;;
+  esac
+}
+
+[ -n "$MODE" ] || select_mode
+[ "$MODE" = "local" ] || [ "$MODE" = "production" ] || die "--mode must be local or production"
+case "$CHRONOVERSE_IMAGE_TAG" in
+  ""|*[!A-Za-z0-9._-]*) die "CHRONOVERSE_IMAGE_TAG contains unsafe characters" ;;
+esac
+if [ "$ROTATE_DOCKER_PROXY_CERTS" = true ] && { [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; }; then
+  die "--rotate-docker-proxy-certs requires a real manifest apply; do not combine it with --dry-run or --skip-apply"
+fi
+
+need_cmd kubectl
+need_cmd openssl
+if [ "$MODE" = "production" ]; then
+  need_cmd keytool
+fi
+
+KUSTOMIZE_DIR="$ROOT_DIR/infra/k8s/overlays/$MODE"
+[ -d "$KUSTOMIZE_DIR" ] || die "missing overlay: $KUSTOMIZE_DIR"
+
+CURRENT_CONTEXT="$(kubectl_cmd config current-context 2>/dev/null || true)"
+
+if [ "$MODE" = "local" ] && [ "$DRY_RUN" = false ] && [ "$CREATE_KIND" = false ] && [ -z "$CONTEXT" ]; then
+  if [ "$CURRENT_CONTEXT" = "docker-desktop" ]; then
+    cat <<'EOF'
+The current kubectl context is docker-desktop.
+
+Docker Desktop's built-in Kubernetes cluster does not expose Docker Engine at
+/var/run/docker.sock inside the node, so Chronoverse container workflows cannot
+start the docker-proxy DaemonSet there.
+EOF
+    if is_tty && confirm "Create or reuse the repo's local kind cluster instead?"; then
+      CREATE_KIND=true
+    else
+      die "use --create-kind or --context <compatible-context> for local Kubernetes setup"
+    fi
+  elif command -v kind >/dev/null 2>&1 && kind get clusters 2>/dev/null | grep -qx chronoverse; then
+    if is_tty && confirm "Use existing kind-chronoverse context for local setup?"; then
+      CONTEXT="kind-chronoverse"
+      CURRENT_CONTEXT="$CONTEXT"
+    fi
+  fi
+fi
+
+if [ "$CREATE_KIND" = true ]; then
+  need_cmd kind
+  [ "$MODE" = "local" ] || die "--create-kind is only supported with --mode local"
+  info "Preparing local kind cluster"
+  if ! kind get clusters 2>/dev/null | grep -qx chronoverse; then
+    kind create cluster --name chronoverse --config "$ROOT_DIR/infra/k8s/overlays/local/kind-cluster.yaml"
+  fi
+  CONTEXT="${CONTEXT:-kind-chronoverse}"
+  CURRENT_CONTEXT="$CONTEXT"
+fi
+
+info "Using kubectl context: ${CURRENT_CONTEXT:-default}"
+info "Using Chronoverse image tag: $CHRONOVERSE_IMAGE_TAG"
+
+if [ "$DRY_RUN" = false ]; then
+  info "Ensuring namespace $NAMESPACE exists"
+  kubectl_cmd create namespace "$NAMESPACE" --dry-run=client -o yaml | kubectl_cmd apply -f -
+fi
+
+if [ "$ROTATE_DOCKER_PROXY_CERTS" = true ]; then
+  kubectl_cmd -n "$NAMESPACE" get daemonset/docker-proxy \
+    deployment/workflow-worker deployment/execution-worker >/dev/null 2>&1 ||
+    die "--rotate-docker-proxy-certs requires an existing Chronoverse deployment; run setup once without the flag first"
+fi
+
+random_hex() {
+  openssl rand -hex "${1:-24}"
+}
+
+secret_keys() {
+  case "$1" in
+    postgres-secret|postgres-app-secret) echo "POSTGRES_USER POSTGRES_PASSWORD POSTGRES_DB" ;;
+    clickhouse-secret) echo "CLICKHOUSE_PASSWORD" ;;
+    meilisearch-secret) echo "MEILISEARCH_MASTER_KEY MEILI_MASTER_KEY" ;;
+    kafka-tls-secret) echo "KAFKA_SSL_KEYSTORE_PASSWORD KAFKA_SSL_TRUSTSTORE_PASSWORD KAFKA_SSL_KEY_PASSWORD" ;;
+    chronoverse-server-security) echo "CRYPTO_SECRET SERVER_CSRF_HMAC_SECRET" ;;
+    docker-proxy-auth) echo "DOCKER_PROXY_TOKEN" ;;
+    docker-proxy-ca) echo "ca.crt" ;;
+    docker-proxy-server) echo "server.pem" ;;
+    docker-proxy-client-runtime-agent) echo "tls.crt tls.key" ;;
+    docker-proxy-client-workflow-worker) echo "tls.crt tls.key" ;;
+    docker-proxy-client-execution-worker) echo "tls.crt tls.key" ;;
+    chronoverse-auth) echo "server-auth.ed server-auth.ed.pub users-service-auth.ed users-service-auth.ed.pub workflows-service-auth.ed workflows-service-auth.ed.pub jobs-service-auth.ed jobs-service-auth.ed.pub notifications-service-auth.ed notifications-service-auth.ed.pub analytics-service-auth.ed analytics-service-auth.ed.pub scheduling-worker-auth.ed scheduling-worker-auth.ed.pub workflow-worker-auth.ed workflow-worker-auth.ed.pub execution-worker-auth.ed execution-worker-auth.ed.pub runtime-agent-auth.ed runtime-agent-auth.ed.pub joblogs-processor-auth.ed joblogs-processor-auth.ed.pub analytics-processor-auth.ed analytics-processor-auth.ed.pub outbox-relay-auth.ed outbox-relay-auth.ed.pub trusted.json" ;;
+    chronoverse-ca) echo "ca.crt" ;;
+    chronoverse-ingress-tls) echo "tls.crt tls.key" ;;
+    chronoverse-client-tls) echo "tls.crt tls.key" ;;
+    chronoverse-service-tls) echo "users-service.crt users-service.key workflows-service.crt workflows-service.key jobs-service.crt jobs-service.key notifications-service.crt notifications-service.key analytics-service.crt analytics-service.key" ;;
+    chronoverse-infra-tls) echo "postgres.crt postgres.key redis.crt redis.key clickhouse.crt clickhouse.key kafka.crt kafka.key meilisearch.crt meilisearch.key" ;;
+    chronoverse-kafka-tls) echo "kafka.keystore.jks kafka.truststore.jks keystore_creds.txt truststore_creds.txt key_creds.txt" ;;
+    grafana-secret) echo "GF_SECURITY_ADMIN_USER GF_SECURITY_ADMIN_PASSWORD" ;;
+    *) die "unknown secret $1" ;;
+  esac
+}
+
+secret_exists() {
+  kubectl_cmd -n "$NAMESPACE" get secret "$1" >/dev/null 2>&1
+}
+
+validate_secret_complete() {
+  local name="$1"
+  local missing=()
+  local key
+  for key in $(secret_keys "$name"); do
+    if ! kubectl_cmd -n "$NAMESPACE" get secret "$name" -o "go-template={{ index .data \"$key\" }}" 2>/dev/null | grep -q .; then
+      missing+=("$key")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    die "secret $name exists but is missing required key(s): ${missing[*]}"
+  fi
+}
+
+secret_decoded_length() {
+  local name="$1"
+  local key="$2"
+  local encoded
+  encoded="$(kubectl_cmd -n "$NAMESPACE" get secret "$name" -o "go-template={{ index .data \"$key\" }}" 2>/dev/null || true)"
+  if [ -z "$encoded" ]; then
+    echo 0
+    return
+  fi
+  printf '%s' "$encoded" | openssl base64 -d -A | wc -c | tr -d ' '
+}
+
+secret_decoded_value() {
+  local name="$1"
+  local key="$2"
+  local encoded
+  encoded="$(kubectl_cmd -n "$NAMESPACE" get secret "$name" -o "go-template={{ index .data \"$key\" }}" 2>/dev/null || true)"
+  [ -n "$encoded" ] || return
+  printf '%s' "$encoded" | openssl base64 -d -A
+}
+
+apply_secret_yaml() {
+  local yaml="$1"
+  if [ "$DRY_RUN" = true ]; then
+    printf '%s\n' "$yaml" | kubectl_cmd apply --dry-run=client -f - >/dev/null
+  else
+    printf '%s\n' "$yaml" | kubectl_cmd apply -f -
+  fi
+}
+
+create_literal_secret() {
+  local name="$1"
+  shift
+  if secret_exists "$name"; then
+    validate_secret_complete "$name"
+    info "Keeping existing complete secret $name"
+    return
+  fi
+  info "Creating missing secret $name"
+  local yaml
+  yaml="$(kubectl_cmd -n "$NAMESPACE" create secret generic "$name" "$@" --dry-run=client -o yaml)"
+  apply_secret_yaml "$yaml"
+}
+
+validate_postgres_database_name() {
+  local database_name="$1" LC_ALL=C
+  case "$database_name" in
+    ""|*[!A-Za-z0-9_]*)
+      die "POSTGRES_DB must contain only ASCII letters, digits, or underscore"
+      ;;
+  esac
+  case "$database_name" in
+    [Pp][Gg][Bb][Oo][Uu][Nn][Cc][Ee][Rr])
+      die "POSTGRES_DB must not use the reserved PgBouncer database name"
+      ;;
+  esac
+  [ "${#database_name}" -le 63 ] || die "POSTGRES_DB must not exceed 63 characters"
+}
+
+create_local_keda_tls_placeholders() {
+  [ "$MODE" = "local" ] || return 0
+
+  local name yaml
+  for name in chronoverse-ca chronoverse-client-tls; do
+    if secret_exists "$name"; then
+      info "Keeping existing local KEDA TLS secret $name"
+      continue
+    fi
+
+    info "Creating local KEDA TLS placeholder $name"
+    if [ "$name" = "chronoverse-ca" ]; then
+      yaml="$(kubectl_cmd -n "$NAMESPACE" create secret generic "$name" \
+        --from-literal=ca.crt=pending-local-certificate-bootstrap \
+        --dry-run=client -o yaml)"
+    else
+      yaml="$(kubectl_cmd -n "$NAMESPACE" create secret generic "$name" \
+        --from-literal=tls.crt=pending-local-certificate-bootstrap \
+        --from-literal=tls.key=pending-local-certificate-bootstrap \
+        --dry-run=client -o yaml)"
+    fi
+    apply_secret_yaml "$yaml"
+  done
+}
+
+TMP_DIR="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "${PATCH_DIR:-}" ]; then
+    rm -rf "$PATCH_DIR"
+  fi
+}
+trap cleanup EXIT
+
+create_data_secrets() {
+  local postgres_password postgres_app_password postgres_db admin_postgres_db app_postgres_db clickhouse_password meili_key kafka_keystore kafka_truststore crypto_secret csrf_secret docker_proxy_token
+  if [ "$MODE" = "local" ]; then
+    postgres_password="chronoverse-local-postgres-password"
+    postgres_app_password="chronoverse-local-app-postgres-password"
+    clickhouse_password="chronoverse-local-clickhouse-password"
+    meili_key="chronoverse-local-meilisearch-master-key"
+    kafka_keystore="chronoverse-local-kafka-keystore-password"
+    kafka_truststore="chronoverse-local-kafka-truststore-password"
+    crypto_secret="chronoverse-local-crypto-key-001"
+    csrf_secret="chronoverse-local-csrf-hmac-0001"
+  else
+    postgres_password="$(random_hex 24)"
+    postgres_app_password="$(random_hex 24)"
+    clickhouse_password="$(random_hex 24)"
+    meili_key="$(random_hex 32)"
+    kafka_keystore="$(random_hex 18)"
+    kafka_truststore="$(random_hex 18)"
+    crypto_secret="$(random_hex 16)"
+    csrf_secret="$(random_hex 32)"
+  fi
+  docker_proxy_token="$(random_hex 32)"
+
+  postgres_db="chronoverse"
+  admin_postgres_db=""
+  app_postgres_db=""
+  if secret_exists postgres-secret; then
+    validate_secret_complete postgres-secret
+    admin_postgres_db="$(secret_decoded_value postgres-secret POSTGRES_DB)"
+    validate_postgres_database_name "$admin_postgres_db"
+    postgres_db="$admin_postgres_db"
+  fi
+  if secret_exists postgres-app-secret; then
+    validate_secret_complete postgres-app-secret
+    app_postgres_db="$(secret_decoded_value postgres-app-secret POSTGRES_DB)"
+    validate_postgres_database_name "$app_postgres_db"
+    if [ -n "$admin_postgres_db" ] && [ "$admin_postgres_db" != "$app_postgres_db" ]; then
+      die "postgres-secret and postgres-app-secret must use the same POSTGRES_DB"
+    fi
+    postgres_db="$app_postgres_db"
+  fi
+  validate_postgres_database_name "$postgres_db"
+
+  create_literal_secret postgres-secret \
+    --from-literal=POSTGRES_USER=postgres \
+    --from-literal=POSTGRES_PASSWORD="$postgres_password" \
+    --from-literal=POSTGRES_DB="$postgres_db"
+
+  create_literal_secret postgres-app-secret \
+    --from-literal=POSTGRES_USER=chronoverse_app \
+    --from-literal=POSTGRES_PASSWORD="$postgres_app_password" \
+    --from-literal=POSTGRES_DB="$postgres_db"
+
+  create_literal_secret clickhouse-secret \
+    --from-literal=CLICKHOUSE_PASSWORD="$clickhouse_password"
+
+  create_literal_secret meilisearch-secret \
+    --from-literal=MEILISEARCH_MASTER_KEY="$meili_key" \
+    --from-literal=MEILI_MASTER_KEY="$meili_key"
+
+  create_literal_secret kafka-tls-secret \
+    --from-literal=KAFKA_SSL_KEYSTORE_PASSWORD="$kafka_keystore" \
+    --from-literal=KAFKA_SSL_TRUSTSTORE_PASSWORD="$kafka_truststore" \
+    --from-literal=KAFKA_SSL_KEY_PASSWORD="$kafka_keystore"
+
+  create_server_security_secret "$crypto_secret" "$csrf_secret"
+
+  create_literal_secret docker-proxy-auth \
+    --from-literal=DOCKER_PROXY_TOKEN="$docker_proxy_token"
+
+  # Grafana admin credentials: local uses fixed defaults, production generates random.
+  local grafana_user="admin"
+  local grafana_password
+  if [ -n "${GF_SECURITY_ADMIN_PASSWORD:-}" ]; then
+    grafana_password="$GF_SECURITY_ADMIN_PASSWORD"
+  elif [ "$MODE" = "local" ]; then
+    grafana_password="chronoverse-local-grafana-password"
+  else
+    grafana_password="$(random_hex 24)"
+  fi
+  create_literal_secret grafana-secret \
+    --from-literal=GF_SECURITY_ADMIN_USER="$grafana_user" \
+    --from-literal=GF_SECURITY_ADMIN_PASSWORD="$grafana_password"
+}
+
+create_server_security_secret() {
+  local crypto_secret="$1"
+  local csrf_secret="$2"
+  local secret_name="chronoverse-server-security"
+
+  if secret_exists "$secret_name"; then
+    validate_secret_complete "$secret_name"
+
+    local crypto_len existing_crypto_secret existing_csrf_secret invalid_reason
+    crypto_len="$(secret_decoded_length "$secret_name" CRYPTO_SECRET)"
+    existing_crypto_secret="$(secret_decoded_value "$secret_name" CRYPTO_SECRET)"
+    existing_csrf_secret="$(secret_decoded_value "$secret_name" SERVER_CSRF_HMAC_SECRET)"
+    invalid_reason=""
+
+    if [ "$existing_crypto_secret" = "$existing_csrf_secret" ]; then
+      invalid_reason="CRYPTO_SECRET and SERVER_CSRF_HMAC_SECRET must be different"
+    elif [ "$crypto_len" != "32" ]; then
+      invalid_reason="CRYPTO_SECRET is $crypto_len bytes; expected 32"
+    fi
+
+    if [ -z "$invalid_reason" ]; then
+      info "Keeping existing complete secret $secret_name"
+      return
+    fi
+
+    if [ "$MODE" != "local" ]; then
+      die "secret $secret_name is invalid: $invalid_reason"
+    fi
+
+    info "Replacing invalid local secret $secret_name because $invalid_reason"
+    if [ "$DRY_RUN" = true ]; then
+      local yaml
+      yaml="$(kubectl_cmd -n "$NAMESPACE" create secret generic "$secret_name" \
+        --from-literal=CRYPTO_SECRET="$crypto_secret" \
+        --from-literal=SERVER_CSRF_HMAC_SECRET="$csrf_secret" \
+        --dry-run=client -o yaml)"
+      apply_secret_yaml "$yaml"
+      return
+    fi
+
+    kubectl_cmd -n "$NAMESPACE" delete secret "$secret_name" --ignore-not-found >/dev/null
+  fi
+
+  create_literal_secret "$secret_name" \
+    --from-literal=CRYPTO_SECRET="$crypto_secret" \
+    --from-literal=SERVER_CSRF_HMAC_SECRET="$csrf_secret"
+}
+
+generate_ca() {
+  openssl genrsa -out "$TMP_DIR/ca.key" 4096 >/dev/null 2>&1
+  openssl req -x509 -new -nodes -key "$TMP_DIR/ca.key" -sha256 -days 3650 -out "$TMP_DIR/ca.crt" -subj "/CN=Chronoverse Kubernetes CA" >/dev/null 2>&1
+}
+
+generate_cert() {
+  local name="$1"
+  local cn="$2"
+  local alt_names="$3"
+  openssl genrsa -out "$TMP_DIR/$name.key" 4096 >/dev/null 2>&1
+  openssl req -new -key "$TMP_DIR/$name.key" -out "$TMP_DIR/$name.csr" -subj "/CN=$cn" >/dev/null 2>&1
+  printf "subjectAltName=%s\n" "$alt_names" > "$TMP_DIR/$name-ext.cnf"
+  openssl x509 -req -in "$TMP_DIR/$name.csr" -CA "$TMP_DIR/ca.crt" -CAkey "$TMP_DIR/ca.key" -CAcreateserial -out "$TMP_DIR/$name.crt" -days 3650 -extfile "$TMP_DIR/$name-ext.cnf" >/dev/null 2>&1
+}
+
+create_file_secret() {
+  local name="$1"
+  shift
+  if secret_exists "$name"; then
+    validate_secret_complete "$name"
+    info "Keeping existing complete secret $name"
+    return
+  fi
+  info "Creating missing secret $name"
+  local yaml
+  yaml="$(kubectl_cmd -n "$NAMESPACE" create secret generic "$name" "$@" --dry-run=client -o yaml)"
+  apply_secret_yaml "$yaml"
+}
+
+create_tls_secret() {
+  local name="$1"
+  local cert="$2"
+  local key="$3"
+  if secret_exists "$name"; then
+    validate_secret_complete "$name"
+    info "Keeping existing complete secret $name"
+    return
+  fi
+  info "Creating missing secret $name"
+  local yaml
+  yaml="$(kubectl_cmd -n "$NAMESPACE" create secret tls "$name" --cert="$cert" --key="$key" --dry-run=client -o yaml)"
+  apply_secret_yaml "$yaml"
+}
+
+create_ingress_tls_secret() {
+  if secret_exists chronoverse-ingress-tls; then
+    validate_secret_complete chronoverse-ingress-tls
+    info "Keeping existing complete secret chronoverse-ingress-tls"
+    return
+  fi
+
+  info "Generating missing production ingress TLS material"
+  openssl req -x509 -newkey rsa:4096 -nodes \
+    -keyout "$TMP_DIR/ingress.key" \
+    -out "$TMP_DIR/ingress.crt" \
+    -sha256 -days 365 \
+    -subj "/CN=chronoverse.example.com" \
+    -addext "subjectAltName=DNS:chronoverse.example.com" >/dev/null 2>&1
+  create_tls_secret chronoverse-ingress-tls "$TMP_DIR/ingress.crt" "$TMP_DIR/ingress.key"
+}
+
+create_auth_secret() {
+  if secret_exists chronoverse-auth; then
+    validate_secret_complete chronoverse-auth
+    return
+  fi
+
+  info "Generating missing production per-issuer auth material"
+  AUTH_ISSUERS="server users-service workflows-service jobs-service notifications-service analytics-service scheduling-worker workflow-worker execution-worker runtime-agent joblogs-processor analytics-processor outbox-relay"
+  mkdir -p "$TMP_DIR/issuers"
+  for iss in $AUTH_ISSUERS; do
+    mkdir -p "$TMP_DIR/issuers/$iss"
+    openssl genpkey -algorithm ED25519 -outform pem -out "$TMP_DIR/issuers/$iss/auth.ed" >/dev/null 2>&1
+    openssl pkey -in "$TMP_DIR/issuers/$iss/auth.ed" -pubout -out "$TMP_DIR/issuers/$iss/auth.ed.pub" >/dev/null 2>&1
+  done
+  # trusted bundle
+  TRUSTED="$TMP_DIR/issuers/trusted.json"
+  printf '{\n' > "$TRUSTED.tmp"
+  first=1
+  for iss in $AUTH_ISSUERS; do
+    kid="$iss:$(date +%Y%m%d)-$(openssl rand -hex 4)"
+    if [ $first -eq 0 ]; then printf ',\n' >> "$TRUSTED.tmp"; fi
+    first=0
+    printf '  "%s": {"iss": "%s", "pub": "%s/auth.ed.pub"}' "$kid" "$iss" "$iss" >> "$TRUSTED.tmp"
+  done
+  printf '\n}\n' >> "$TRUSTED.tmp"
+  mv "$TRUSTED.tmp" "$TRUSTED"
+  # create secret with per-issuer keys
+  create_file_secret chronoverse-auth \
+    --from-file=trusted.json="$TRUSTED" \
+    --from-file=server-auth.ed="$TMP_DIR/issuers/server/auth.ed" \
+    --from-file=server-auth.ed.pub="$TMP_DIR/issuers/server/auth.ed.pub" \
+    --from-file=users-service-auth.ed="$TMP_DIR/issuers/users-service/auth.ed" \
+    --from-file=users-service-auth.ed.pub="$TMP_DIR/issuers/users-service/auth.ed.pub" \
+    --from-file=workflows-service-auth.ed="$TMP_DIR/issuers/workflows-service/auth.ed" \
+    --from-file=workflows-service-auth.ed.pub="$TMP_DIR/issuers/workflows-service/auth.ed.pub" \
+    --from-file=jobs-service-auth.ed="$TMP_DIR/issuers/jobs-service/auth.ed" \
+    --from-file=jobs-service-auth.ed.pub="$TMP_DIR/issuers/jobs-service/auth.ed.pub" \
+    --from-file=notifications-service-auth.ed="$TMP_DIR/issuers/notifications-service/auth.ed" \
+    --from-file=notifications-service-auth.ed.pub="$TMP_DIR/issuers/notifications-service/auth.ed.pub" \
+    --from-file=analytics-service-auth.ed="$TMP_DIR/issuers/analytics-service/auth.ed" \
+    --from-file=analytics-service-auth.ed.pub="$TMP_DIR/issuers/analytics-service/auth.ed.pub" \
+    --from-file=scheduling-worker-auth.ed="$TMP_DIR/issuers/scheduling-worker/auth.ed" \
+    --from-file=scheduling-worker-auth.ed.pub="$TMP_DIR/issuers/scheduling-worker/auth.ed.pub" \
+    --from-file=workflow-worker-auth.ed="$TMP_DIR/issuers/workflow-worker/auth.ed" \
+    --from-file=workflow-worker-auth.ed.pub="$TMP_DIR/issuers/workflow-worker/auth.ed.pub" \
+    --from-file=execution-worker-auth.ed="$TMP_DIR/issuers/execution-worker/auth.ed" \
+    --from-file=execution-worker-auth.ed.pub="$TMP_DIR/issuers/execution-worker/auth.ed.pub" \
+    --from-file=runtime-agent-auth.ed="$TMP_DIR/issuers/runtime-agent/auth.ed" \
+    --from-file=runtime-agent-auth.ed.pub="$TMP_DIR/issuers/runtime-agent/auth.ed.pub" \
+    --from-file=joblogs-processor-auth.ed="$TMP_DIR/issuers/joblogs-processor/auth.ed" \
+    --from-file=joblogs-processor-auth.ed.pub="$TMP_DIR/issuers/joblogs-processor/auth.ed.pub" \
+    --from-file=analytics-processor-auth.ed="$TMP_DIR/issuers/analytics-processor/auth.ed" \
+    --from-file=analytics-processor-auth.ed.pub="$TMP_DIR/issuers/analytics-processor/auth.ed.pub" \
+    --from-file=outbox-relay-auth.ed="$TMP_DIR/issuers/outbox-relay/auth.ed" \
+    --from-file=outbox-relay-auth.ed.pub="$TMP_DIR/issuers/outbox-relay/auth.ed.pub"
+}
+
+create_production_tls_secrets() {
+  local tls_required=(
+    chronoverse-ca
+    chronoverse-client-tls
+    chronoverse-service-tls
+    chronoverse-infra-tls
+    chronoverse-kafka-tls
+  )
+  create_auth_secret
+  create_ingress_tls_secret
+
+  local existing_count=0
+  local secret
+  for secret in "${tls_required[@]}"; do
+    if secret_exists "$secret"; then
+      validate_secret_complete "$secret"
+      existing_count=$((existing_count + 1))
+    fi
+  done
+  if [ "$existing_count" -eq "${#tls_required[@]}" ]; then
+    kubectl_cmd -n "$NAMESPACE" get secret chronoverse-infra-tls -o jsonpath='{.data.postgres\.crt}' | openssl base64 -d -A > "$TMP_DIR/existing-postgres.crt"
+    if ! openssl x509 -in "$TMP_DIR/existing-postgres.crt" -noout -text | grep -q 'DNS:postgres-primary'; then
+      die "existing PostgreSQL certificate does not cover postgres-primary; rotate the atomic Chronoverse TLS secret set before applying PgBouncer"
+    fi
+    return
+  fi
+  if [ "$existing_count" -gt 0 ]; then
+    die "production TLS secrets are an atomic trust chain; either provide all of ${tls_required[*]} or delete the partial set and rerun setup"
+  fi
+
+  info "Generating missing production TLS material"
+  generate_ca
+  local svc
+  for svc in users-service workflows-service jobs-service notifications-service analytics-service postgres redis clickhouse kafka meilisearch; do
+    if [ "$svc" = postgres ]; then
+      generate_cert "$svc" "$svc" "DNS:postgres,DNS:postgres.$NAMESPACE,DNS:postgres.$NAMESPACE.svc,DNS:postgres-primary,DNS:postgres-primary.$NAMESPACE,DNS:postgres-primary.$NAMESPACE.svc,IP:127.0.0.1"
+    else
+      generate_cert "$svc" "$svc" "DNS:$svc,DNS:$svc.$NAMESPACE,DNS:$svc.$NAMESPACE.svc,IP:127.0.0.1"
+    fi
+  done
+  generate_cert client chronoverse-client "DNS:client"
+
+  create_file_secret chronoverse-ca \
+    --from-file=ca.crt="$TMP_DIR/ca.crt"
+  create_file_secret chronoverse-client-tls \
+    --from-file=tls.crt="$TMP_DIR/client.crt" \
+    --from-file=tls.key="$TMP_DIR/client.key"
+  create_file_secret chronoverse-service-tls \
+    --from-file=users-service.crt="$TMP_DIR/users-service.crt" \
+    --from-file=users-service.key="$TMP_DIR/users-service.key" \
+    --from-file=workflows-service.crt="$TMP_DIR/workflows-service.crt" \
+    --from-file=workflows-service.key="$TMP_DIR/workflows-service.key" \
+    --from-file=jobs-service.crt="$TMP_DIR/jobs-service.crt" \
+    --from-file=jobs-service.key="$TMP_DIR/jobs-service.key" \
+    --from-file=notifications-service.crt="$TMP_DIR/notifications-service.crt" \
+    --from-file=notifications-service.key="$TMP_DIR/notifications-service.key" \
+    --from-file=analytics-service.crt="$TMP_DIR/analytics-service.crt" \
+    --from-file=analytics-service.key="$TMP_DIR/analytics-service.key"
+  create_file_secret chronoverse-infra-tls \
+    --from-file=postgres.crt="$TMP_DIR/postgres.crt" \
+    --from-file=postgres.key="$TMP_DIR/postgres.key" \
+    --from-file=redis.crt="$TMP_DIR/redis.crt" \
+    --from-file=redis.key="$TMP_DIR/redis.key" \
+    --from-file=clickhouse.crt="$TMP_DIR/clickhouse.crt" \
+    --from-file=clickhouse.key="$TMP_DIR/clickhouse.key" \
+    --from-file=kafka.crt="$TMP_DIR/kafka.crt" \
+    --from-file=kafka.key="$TMP_DIR/kafka.key" \
+    --from-file=meilisearch.crt="$TMP_DIR/meilisearch.crt" \
+    --from-file=meilisearch.key="$TMP_DIR/meilisearch.key"
+
+  local keystore_password truststore_password
+  keystore_password="$(random_hex 18)"
+  truststore_password="$(random_hex 18)"
+  openssl pkcs12 -export -in "$TMP_DIR/kafka.crt" -inkey "$TMP_DIR/kafka.key" -certfile "$TMP_DIR/ca.crt" -out "$TMP_DIR/kafka.p12" -name kafka -password "pass:$keystore_password" >/dev/null 2>&1
+  keytool -importkeystore -deststorepass "$keystore_password" -destkeypass "$keystore_password" -destkeystore "$TMP_DIR/kafka.keystore.jks" -srckeystore "$TMP_DIR/kafka.p12" -srcstoretype PKCS12 -srcstorepass "$keystore_password" -alias kafka >/dev/null 2>&1
+  keytool -import -trustcacerts -alias CARoot -file "$TMP_DIR/ca.crt" -keystore "$TMP_DIR/kafka.truststore.jks" -storepass "$truststore_password" -noprompt >/dev/null 2>&1
+  printf "%s\n" "$keystore_password" > "$TMP_DIR/keystore_creds.txt"
+  printf "%s\n" "$truststore_password" > "$TMP_DIR/truststore_creds.txt"
+  printf "%s\n" "$keystore_password" > "$TMP_DIR/key_creds.txt"
+  create_file_secret chronoverse-kafka-tls \
+    --from-file=kafka.keystore.jks="$TMP_DIR/kafka.keystore.jks" \
+    --from-file=kafka.truststore.jks="$TMP_DIR/kafka.truststore.jks" \
+    --from-file=keystore_creds.txt="$TMP_DIR/keystore_creds.txt" \
+    --from-file=truststore_creds.txt="$TMP_DIR/truststore_creds.txt" \
+    --from-file=key_creds.txt="$TMP_DIR/key_creds.txt"
+
+}
+
+create_docker_proxy_tls_secrets() {
+  local required=(docker-proxy-ca docker-proxy-server docker-proxy-client-runtime-agent docker-proxy-client-workflow-worker docker-proxy-client-execution-worker)
+  local existing_count=0
+  local secret
+  for secret in "${required[@]}"; do
+    if secret_exists "$secret"; then
+      validate_secret_complete "$secret"
+      existing_count=$((existing_count + 1))
+    fi
+  done
+  if [ "$existing_count" -eq "${#required[@]}" ]; then
+    return
+  fi
+  if [ "$existing_count" -gt 0 ]; then
+    die "docker-proxy TLS secrets are an atomic set; either provide all of ${required[*]} or delete the partial set and rerun setup"
+  fi
+
+  info "Generating missing docker-proxy mTLS material"
+  openssl genrsa -out "$TMP_DIR/docker-proxy-ca.key" 4096 >/dev/null 2>&1
+  openssl req -x509 -new -nodes -key "$TMP_DIR/docker-proxy-ca.key" -sha256 -days 3650 -out "$TMP_DIR/docker-proxy-ca.crt" -subj "/CN=docker-proxy-ca" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" >/dev/null 2>&1
+
+  openssl genrsa -out "$TMP_DIR/docker-proxy-server.key" 4096 >/dev/null 2>&1
+  openssl req -new -key "$TMP_DIR/docker-proxy-server.key" -out "$TMP_DIR/docker-proxy-server.csr" -subj "/CN=docker-proxy" >/dev/null 2>&1
+  cat > "$TMP_DIR/docker-proxy-server-ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:docker-proxy,DNS:docker-proxy.chronoverse,DNS:docker-proxy.chronoverse.svc,IP:127.0.0.1
+EOF
+  openssl x509 -req -in "$TMP_DIR/docker-proxy-server.csr" -CA "$TMP_DIR/docker-proxy-ca.crt" -CAkey "$TMP_DIR/docker-proxy-ca.key" -CAcreateserial -out "$TMP_DIR/docker-proxy-server.crt" -days 3650 -extfile "$TMP_DIR/docker-proxy-server-ext.cnf" >/dev/null 2>&1
+  cat "$TMP_DIR/docker-proxy-server.crt" "$TMP_DIR/docker-proxy-server.key" > "$TMP_DIR/docker-proxy-server.pem"
+
+  for client in runtime-agent workflow-worker execution-worker; do
+    openssl genrsa -out "$TMP_DIR/docker-proxy-client-$client.key" 4096 >/dev/null 2>&1
+    openssl req -new -key "$TMP_DIR/docker-proxy-client-$client.key" -out "$TMP_DIR/docker-proxy-client-$client.csr" -subj "/CN=docker-proxy-client-$client" >/dev/null 2>&1
+    cat > "$TMP_DIR/docker-proxy-client-$client-ext.cnf" <<EOF
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:docker-proxy-client-$client
+EOF
+    openssl x509 -req -in "$TMP_DIR/docker-proxy-client-$client.csr" -CA "$TMP_DIR/docker-proxy-ca.crt" -CAkey "$TMP_DIR/docker-proxy-ca.key" -CAcreateserial -out "$TMP_DIR/docker-proxy-client-$client.crt" -days 3650 -extfile "$TMP_DIR/docker-proxy-client-$client-ext.cnf" >/dev/null 2>&1
+  done
+
+  create_file_secret docker-proxy-ca --from-file=ca.crt="$TMP_DIR/docker-proxy-ca.crt"
+  create_file_secret docker-proxy-server --from-file=server.pem="$TMP_DIR/docker-proxy-server.pem"
+  create_file_secret docker-proxy-client-runtime-agent --from-file=tls.crt="$TMP_DIR/docker-proxy-client-runtime-agent.crt" --from-file=tls.key="$TMP_DIR/docker-proxy-client-runtime-agent.key"
+  create_file_secret docker-proxy-client-workflow-worker --from-file=tls.crt="$TMP_DIR/docker-proxy-client-workflow-worker.crt" --from-file=tls.key="$TMP_DIR/docker-proxy-client-workflow-worker.key"
+  create_file_secret docker-proxy-client-execution-worker --from-file=tls.crt="$TMP_DIR/docker-proxy-client-execution-worker.crt" --from-file=tls.key="$TMP_DIR/docker-proxy-client-execution-worker.key"
+}
+
+check_storage() {
+  if [ "$MODE" != "production" ]; then
+    return
+  fi
+  if [ -n "$STORAGE_CLASS" ]; then
+    info "Using requested production StorageClass: $STORAGE_CLASS"
+    return
+  fi
+  if kubectl_cmd get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null | grep -q .; then
+    info "Using cluster default StorageClass"
+    return
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    info "No default StorageClass found during dry-run; production apply will require --storage-class"
+    return
+  fi
+  if confirm "No default StorageClass was found. Continue only if your PVCs will bind through another provisioner?"; then
+    return
+  fi
+  die "production requires a default StorageClass, --storage-class, or explicit storage provisioning"
+}
+
+check_keda() {
+  if [ "$DRY_RUN" = true ]; then
+    return
+  fi
+  if ! kubectl_cmd get crd scaledobjects.keda.sh >/dev/null 2>&1; then
+    cat >&2 <<'EOF'
+KEDA is required for Chronoverse Kafka-lag autoscaling but is not installed.
+Install it as cluster infrastructure, then rerun this script:
+
+  helm repo add kedacore https://kedacore.github.io/charts
+  helm repo update
+  helm upgrade --install keda kedacore/keda --version 2.21.0 --namespace keda --create-namespace
+  kubectl label namespace keda chronoverse.io/keda-kafka-access=true --overwrite
+
+Verify with: kubectl get crd scaledobjects.keda.sh
+EOF
+    die "missing KEDA prerequisite"
+  fi
+  if ! kubectl_cmd get apiservice v1beta1.external.metrics.k8s.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}' 2>/dev/null | grep -q True; then
+    die "KEDA CRDs exist but its external metrics API is not available; repair the platform installation and verify kubectl get apiservice v1beta1.external.metrics.k8s.io"
+  fi
+
+  local keda_namespace keda_network_access
+  keda_namespace="$(kubectl_cmd get apiservice v1beta1.external.metrics.k8s.io \
+    -o jsonpath='{.spec.service.namespace}' 2>/dev/null || true)"
+  [ -n "$keda_namespace" ] || die "KEDA external metrics API does not identify its serving namespace"
+  keda_network_access="$(kubectl_cmd get namespace "$keda_namespace" \
+    -o jsonpath='{.metadata.labels.chronoverse\.io/keda-kafka-access}' 2>/dev/null || true)"
+  if [ "$keda_network_access" != "true" ]; then
+    cat >&2 <<EOF
+KEDA is available in namespace $keda_namespace, but that namespace is not
+authorized by the Chronoverse Kafka NetworkPolicy. Label this platform-owned
+namespace, then rerun setup:
+
+  kubectl label namespace $keda_namespace chronoverse.io/keda-kafka-access=true --overwrite
+EOF
+    die "KEDA namespace is missing chronoverse.io/keda-kafka-access=true"
+  fi
+
+  info "KEDA prerequisite is available in authorized namespace $keda_namespace"
+}
+
+check_docker_nodes() {
+  if [ "$DRY_RUN" = true ]; then
+    return
+  fi
+  local nodes
+  nodes="$(kubectl_cmd get nodes -l chronoverse.io/docker-workloads=true -o name 2>/dev/null || true)"
+  if [ -z "$nodes" ]; then
+    cat >&2 <<'EOF'
+No Docker-capable Kubernetes node is labeled for Chronoverse container jobs.
+After confirming /var/run/docker.sock is available on the intended node(s), run:
+
+  kubectl label node <node-name> chronoverse.io/docker-workloads=true
+
+Label every node that may own Chronoverse Docker workloads, then rerun setup.
+EOF
+    die "missing chronoverse.io/docker-workloads=true node label"
+  fi
+  info "Docker-capable nodes: $(echo "$nodes" | sed 's|node/||g' | tr '\n' ' ')"
+}
+
+check_optional_cluster_services() {
+  if [ "$DRY_RUN" = true ]; then
+    return
+  fi
+  if [ "$MODE" = "production" ] && ! kubectl_cmd get apiservice v1beta1.metrics.k8s.io -o jsonpath='{.status.conditions[?(@.type=="Available")].status}' 2>/dev/null | grep -q True; then
+    warn "Kubernetes resource metrics API is unavailable; install metrics-server (or your provider's equivalent) before relying on service CPU/memory HPAs"
+  fi
+  if ! kubectl_cmd get ingressclass nginx >/dev/null 2>&1; then
+    warn "IngressClass nginx is unavailable; the Chronoverse Ingress will not route until an nginx-compatible ingress controller is provisioned (port-forward access remains available)"
+  else
+    INGRESS_NGINX_AVAILABLE=true
+    info "IngressClass nginx is available"
+  fi
+}
+
+delete_bootstrap_jobs() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  local jobs=(init-postgres-app-role database-migration init-kafka-topics)
+  if [ "$MODE" = "local" ]; then
+    jobs+=(init-certs init-service-certs init-keda-secrets)
+  fi
+
+  info "Recreating bootstrap jobs for $MODE apply"
+  kubectl_cmd -n "$NAMESPACE" delete job "${jobs[@]}" --ignore-not-found >/dev/null
+}
+
+wait_for_bootstrap_jobs() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  local job jobs=(init-postgres-app-role database-migration init-kafka-topics)
+  if [ "$MODE" = "local" ]; then
+    jobs=(init-certs init-service-certs init-keda-secrets "${jobs[@]}")
+  fi
+  # Deployments are applied in the same transaction as these Jobs.  Waiting
+  # here establishes the schema/topic readiness barrier before we declare the
+  # application rollout complete; otherwise a cold datastore start can leave
+  # pods permanently CrashLooping after their short startup retry budget.
+  for job in "${jobs[@]}"; do
+    info "Waiting for bootstrap Job $job"
+    kubectl_cmd -n "$NAMESPACE" wait --for=condition=complete "job/$job" --timeout=20m
+  done
+}
+
+reconcile_keda_scaled_objects() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  local reconcile_id scaled_object scaled_objects
+  scaled_objects="$(kubectl_cmd -n "$NAMESPACE" get scaledobjects.keda.sh \
+    -l app.kubernetes.io/part-of=chronoverse -o name 2>/dev/null || true)"
+  [ -n "$scaled_objects" ] || return 0
+
+  # KEDA can evaluate the ScaledObjects before Kafka has started on a cold
+  # cluster.  A failed initial scaler check does not necessarily reconcile as
+  # soon as the broker becomes ready, leaving the generated HPAs absent.  The
+  # topic bootstrap Job proves that Kafka and its TLS listener are usable, so
+  # force one reconciliation after that readiness barrier and require every
+  # scaler to become Ready before setup succeeds.
+  reconcile_id="$(date +%s)"
+  info "Reconciling KEDA ScaledObjects after Kafka bootstrap"
+  while IFS= read -r scaled_object; do
+    [ -n "$scaled_object" ] || continue
+    kubectl_cmd -n "$NAMESPACE" annotate "$scaled_object" \
+      chronoverse.io/reconcile="$reconcile_id" --overwrite >/dev/null
+  done <<EOF
+$scaled_objects
+EOF
+
+  while IFS= read -r scaled_object; do
+    [ -n "$scaled_object" ] || continue
+    kubectl_cmd -n "$NAMESPACE" wait --for=condition=Ready "$scaled_object" --timeout=5m
+  done <<EOF
+$scaled_objects
+EOF
+}
+
+wait_for_database_pooler() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  # A PgBouncer configuration change can trigger its rollout during apply.
+  # Do not restart database clients until the transaction pool is available;
+  # otherwise their first health check can race the temporary empty Service.
+  info "Waiting for PgBouncer rollout"
+  kubectl_cmd -n "$NAMESPACE" rollout status deployment/pgbouncer --timeout=10m
+}
+
+restart_runtime_daemonset() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  # runtime-agent registers itself in the runtime_nodes table.  On a clean
+  # install the DaemonSet can start before database-migration creates that
+  # table and remain in CrashLoopBackOff after setup otherwise completes.
+  info "Restarting docker-proxy DaemonSet after database bootstrap"
+  kubectl_cmd -n "$NAMESPACE" rollout restart daemonset/docker-proxy
+  kubectl_cmd -n "$NAMESPACE" rollout status daemonset/docker-proxy --timeout=10m
+}
+
+restart_application_deployments() {
+  if [ "$DRY_RUN" = true ] || [ "$SKIP_APPLY" = true ]; then
+    return
+  fi
+
+  local deployment deployments
+  deployments="$(kubectl_cmd -n "$NAMESPACE" get deployments -l app.kubernetes.io/part-of=chronoverse -o name | grep -Ev '/(lgtm|nginx|pgbouncer)$' || true)"
+  [ -n "$deployments" ] || return 0
+
+  info "Restarting stateless Chronoverse Deployments after bootstrap completion"
+  while IFS= read -r deployment; do
+    [ -n "$deployment" ] || continue
+    kubectl_cmd -n "$NAMESPACE" rollout restart "$deployment"
+  done <<EOF
+$deployments
+EOF
+
+  while IFS= read -r deployment; do
+    [ -n "$deployment" ] || continue
+    kubectl_cmd -n "$NAMESPACE" rollout status "$deployment" --timeout=10m
+  done <<EOF
+$deployments
+EOF
+}
+
+check_storage
+check_keda
+check_docker_nodes
+check_optional_cluster_services
+create_data_secrets
+create_local_keda_tls_placeholders
+if [ "$MODE" = "production" ]; then
+  create_production_tls_secrets
+fi
+create_docker_proxy_tls_secrets
+
+# Prerequisite-only runs do not render or apply the runtime-agent policies, so
+# they must not require deployment-time node CIDR configuration.
+if [ "$SKIP_APPLY" = true ]; then
+  info "Skipping manifest apply"
+  exit 0
+fi
+
+# Host-network runtime-agent traffic is seen as node traffic by some CNIs.
+# Keep PgBouncer closed to arbitrary sources and allow only the nodes that can
+# run the Docker proxy. Production requires a stable operator-supplied node
+# CIDR so node replacement/scale-out remains covered; local mode may use a
+# current-node snapshot for convenience.
+append_runtime_node_prefix() {
+  case "$1" in
+    *:*) echo "$1/128" ;;
+    *)   echo "$1/32" ;;
+  esac
+}
+validate_runtime_cidr() {
+  local cidr="$1" address prefix octet group compressed nonempty
+  case "$cidr" in
+    */*) ;;
+    *) die "runtime node entries must be CIDRs (for example 10.0.0.0/16): $cidr" ;;
+  esac
+  address="${cidr%/*}"
+  prefix="${cidr##*/}"
+  case "$prefix" in
+    ''|*[!0-9]*) die "invalid runtime node CIDR prefix: $cidr" ;;
+  esac
+  [ "$prefix" -gt 0 ] || die "runtime node CIDR must not be /0: $cidr"
+  case "$address" in
+    *:*)
+      [ "$prefix" -le 128 ] || die "invalid IPv6 runtime node CIDR: $cidr"
+      case "$address" in *[!0-9A-Fa-f:]*|'') die "invalid IPv6 runtime node CIDR: $cidr" ;; esac
+      case "$address" in *:::*) die "invalid IPv6 runtime node CIDR: $cidr" ;; esac
+      case "$address" in
+        :*) case "$address" in ::*) ;; *) die "invalid IPv6 runtime node CIDR: $cidr" ;; esac ;;
+      esac
+      case "$address" in
+        *:) case "$address" in *::) ;; *) die "invalid IPv6 runtime node CIDR: $cidr" ;; esac ;;
+      esac
+      compressed=false
+      case "$address" in *::* ) compressed=true ;; esac
+      case "${address/::/}" in *::* ) die "invalid IPv6 runtime node CIDR: $cidr" ;; esac
+      IFS=: read -r -a group_array <<< "$address"
+      local group_count="${#group_array[@]}"
+      if [ "$compressed" = true ]; then
+        nonempty=0
+        for group in "${group_array[@]}"; do
+          [ -n "$group" ] && nonempty=$((nonempty + 1))
+        done
+        [ "$nonempty" -le 7 ] || die "invalid IPv6 runtime node CIDR: $cidr"
+      else
+        [ "$group_count" -eq 8 ] || die "invalid IPv6 runtime node CIDR: $cidr"
+        for group in "${group_array[@]}"; do
+          [ -n "$group" ] || die "invalid IPv6 runtime node CIDR: $cidr"
+        done
+      fi
+      for group in "${group_array[@]}"; do
+        [ -z "$group" ] && continue
+        [ "${#group}" -le 4 ] || die "invalid IPv6 runtime node CIDR: $cidr"
+      done
+      ;;
+    *)
+      [ "$prefix" -le 32 ] || die "invalid IPv4 runtime node CIDR: $cidr"
+      case "$address" in .*|*.|*..*) die "invalid IPv4 runtime node CIDR: $cidr" ;; esac
+      local octets=()
+      IFS=. read -r -a octets <<< "$address"
+      [ "${#octets[@]}" -eq 4 ] || die "invalid IPv4 runtime node CIDR: $cidr"
+      for octet in "${octets[@]}"; do
+        case "$octet" in ''|*[!0-9]*) die "invalid IPv4 runtime node CIDR: $cidr" ;; esac
+        [ "$octet" -le 255 ] || die "invalid IPv4 runtime node CIDR: $cidr"
+      done
+      ;;
+  esac
+}
+
+RUNTIME_NODE_CIDRS="$(echo "$RUNTIME_NODE_CIDRS" | tr ',[:space:]' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+if [ -z "$RUNTIME_NODE_CIDRS" ]; then
+  if [ "$MODE" = "production" ]; then
+    die "production requires --runtime-node-cidrs with the stable node-pool CIDR(s) used by host-network runtime-agent"
+  fi
+  if ! RUNTIME_NODE_IPS="$(kubectl_cmd get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | sort -u)"; then
+    RUNTIME_NODE_IPS=""
+  fi
+  if [ -z "$RUNTIME_NODE_IPS" ]; then
+    die "cannot determine node InternalIPs for host-network runtime-agent PostgreSQL access — pass --runtime-node-cidrs <list>"
+  fi
+  RUNTIME_NODE_CIDRS="$(for ip in $RUNTIME_NODE_IPS; do append_runtime_node_prefix "$ip"; done | tr '\n' ' ' | sed 's/ $//')"
+  warn "PgBouncer host-network access uses a current-node CIDR snapshot ($RUNTIME_NODE_CIDRS); pass --runtime-node-cidrs with a stable node range for scale-out"
+else
+  for cidr in $RUNTIME_NODE_CIDRS; do
+    validate_runtime_cidr "$cidr"
+  done
+  info "Using operator-provided runtime-agent node CIDRs: $RUNTIME_NODE_CIDRS"
+fi
+
+# Detect the cluster's node pod CIDRs so the nginx ingress can recover real
+# client addresses from X-Forwarded-For (see nginx-realip-config). Production
+# only: the local overlay's kind default is already correct.
+REALIP_DETECTED=""
+if [ "$MODE" = "production" ] && [ "$INGRESS_NGINX_AVAILABLE" = true ]; then
+  if [ -n "$REALIP_CIDRS" ]; then
+    # Operator override via --realip-cidrs: normalize commas to spaces.
+    REALIP_DETECTED="$(echo "$REALIP_CIDRS" | tr ',' ' ' | tr -s ' ' | sed 's/^ //; s/ $//')"
+    info "Using operator-provided client-IP trust ranges: $REALIP_DETECTED"
+  else
+    # Trust exactly where the ingress-nginx controllers connect from:
+    # hostNetwork controllers connect from node addresses, pod-network
+    # controllers from their pod addresses. The Go template emits an
+    # explicit boolean because PodSpec.hostNetwork is omitempty — pods
+    # omit it entirely, which would shift jsonpath columns.
+    append_ip_prefix() {
+      case "$1" in
+        *:*) echo "$1/128" ;;
+        *)   echo "$1/32" ;;
+      esac
+    }
+
+    # Pipe-delimited with "-" placeholders: podIP and hostIP are optional
+    # status fields (a Pending pod may not have them yet), and whitespace
+    # separation would shift columns when one is absent.
+    if ! CONTROLLER_ROWS="$(kubectl_cmd get pods -A -l app.kubernetes.io/component=controller,app.kubernetes.io/name=ingress-nginx -o go-template='{{range .items}}{{if .spec.hostNetwork}}true{{else}}false{{end}}|{{if .status.podIP}}{{.status.podIP}}{{else}}-{{end}}|{{if .status.hostIP}}{{.status.hostIP}}{{else}}-{{end}}{{"\n"}}{{end}}' 2>/dev/null)"; then
+      warn "could not query ingress-nginx controller pods"
+      CONTROLLER_ROWS=""
+    fi
+
+    # Track observed network MODES separately from address availability: a
+    # Pending pod has no podIP/hostIP yet, but during a network-mode rollout
+    # it still reveals the mode being rolled out to. Ignoring it would let
+    # setup succeed with trust ranges covering only the old mode, leaving
+    # the new controller's sources untrusted once it starts serving.
+    HOSTNET_SEEN=false
+    PODNET_SEEN=false
+    PODNET_IPS=""
+    while IFS='|' read -r hn pod_ip _host_ip; do
+      [ -n "${hn:-}" ] || continue
+      case "$hn" in
+        true)  HOSTNET_SEEN=true ;;
+        false) PODNET_SEEN=true
+               [ -n "$pod_ip" ] && [ "$pod_ip" != "-" ] && PODNET_IPS="$PODNET_IPS $pod_ip" ;;
+      esac
+    done <<EOF
+$CONTROLLER_ROWS
+EOF
+    PODNET_IPS="$(echo "$PODNET_IPS" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+
+    NODE_POD_CIDRS=""
+    if ! NODE_POD_CIDRS="$(kubectl_cmd get nodes -o jsonpath='{.items[*].spec.podCIDRs[*]}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"; then
+      warn "could not query node pod CIDRs"
+      NODE_POD_CIDRS=""
+    fi
+    if [ -z "$NODE_POD_CIDRS" ]; then
+      if ! NODE_POD_CIDRS="$(kubectl_cmd get nodes -o jsonpath='{.items[*].spec.podCIDR}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"; then
+        warn "could not query node pod CIDR (spec.podCIDR)"
+        NODE_POD_CIDRS=""
+      fi
+    fi
+
+    # Assemble independently: hostNetwork controllers contribute their node
+    # address; pod-network controllers are covered by node pod CIDRs when
+    # the cluster allocates them, otherwise by their current pod addresses.
+    TRUST_IPS=""
+    if [ "$HOSTNET_SEEN" = true ]; then
+      # hostNetwork controllers connect from node addresses. Trust every
+      # node InternalIP so reschedules or scale-out to existing nodes stay
+      # trusted; nodes added after this setup run still require a re-run
+      # or an explicit --realip-cidrs with the node range.
+      if ! NODE_IPS="$(kubectl_cmd get nodes -o jsonpath='{.items[*].status.addresses[?(@.type=="InternalIP")].address}' 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"; then
+        warn "could not query node addresses"
+        NODE_IPS=""
+      fi
+      if [ -z "$NODE_IPS" ]; then
+        die "cannot determine host-network node address range — pass --realip-cidrs <list> with the ingress-nginx node range (e.g. the cluster's node InternalIPs) so per-client rate limits survive controller rescheduling (node listing failed or returned empty while hostNetwork controllers were detected)"
+      fi
+      TRUST_IPS="$(for ip in $NODE_IPS; do append_ip_prefix "$ip"; done | tr '\n' ' ' | sed 's/ $//')"
+      warn "hostNetwork trust ranges cover the cluster's current nodes — nodes added later need a setup re-run, or set --realip-cidrs with the node range for stability"
+    fi
+    if [ "$PODNET_SEEN" = true ]; then
+      if [ -n "$NODE_POD_CIDRS" ]; then
+        if [ "$ALLOW_REALIP_SNAPSHOT" != true ]; then
+          die "pod-network trust ranges are a point-in-time snapshot of node pod CIDRs ($NODE_POD_CIDRS) — for scalable production, pass --realip-cidrs <list> with the cluster's stable pod range (e.g. the kube-controller-manager --cluster-cidr); for static clusters where nodes never scale out, pass --allow-realip-snapshot to acknowledge that new nodes with disjoint CIDRs will be untrusted until a setup re-run and nginx rollout"
+        fi
+        TRUST_IPS="$TRUST_IPS $NODE_POD_CIDRS"
+        warn "pod-network trust ranges are a snapshot of current node pod CIDRs ($NODE_POD_CIDRS) — new nodes with disjoint CIDRs need a setup re-run or --realip-cidrs with the cluster's pod range for stability (e.g. the cluster's --cluster-cidr or pod CIDR supernet); otherwise clients via new controllers will share one rate-limit bucket"
+      elif [ -n "$PODNET_IPS" ]; then
+        if [ "$ALLOW_REALIP_SNAPSHOT" != true ]; then
+          die "trusted ranges derived from current ingress-nginx pod IPs are ephemeral ($PODNET_IPS) — for production, pass --realip-cidrs <list> with the cluster's stable pod range (e.g. the kube-controller-manager --cluster-cidr); for ephemeral or static clusters, pass --allow-realip-snapshot to acknowledge that a controller rollout will leave clients sharing one rate-limit bucket until a setup re-run and nginx rollout"
+        fi
+        TRUST_IPS="$TRUST_IPS $(for ip in $PODNET_IPS; do append_ip_prefix "$ip"; done | tr '\n' ' ' | sed 's/ $//')"
+        warn "trusted ranges derived from current ingress-nginx pod IPs; these are ephemeral — prefer --realip-cidrs with a stable range for production"
+      else
+        die "pod-network controllers detected but neither node pod CIDRs nor usable pod addresses are available — pass --realip-cidrs <list> with the cluster's pod-network range (or restore node/pod query access) so pod-network controller clients get per-client rate limits"
+      fi
+    fi
+    if [ -z "$TRUST_IPS" ]; then
+      # Controller mode could not be determined (query failed, or no
+      # controller pods matched the labels). The production overlay ships
+      # a placeholder trust list, so applying anything here would either
+      # break hostNetwork deployments or stomp a previously-correct
+      # configuration. Refuse to guess: the operator must state the range.
+      die "cannot determine the ingress-nginx client-IP source range — pass --realip-cidrs <list> (the addresses your ingress-nginx controllers connect from) so per-client rate limits match this deployment"
+    fi
+
+    if [ -n "$TRUST_IPS" ]; then
+      REALIP_DETECTED="$(echo "$TRUST_IPS" | tr ' ' '\n' | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+      if [ "$HOSTNET_SEEN" = true ]; then
+        info "Client-IP trust ranges include hostNetwork controller node addresses: $REALIP_DETECTED"
+      else
+        info "Detected client-IP trust ranges for nginx: $REALIP_DETECTED"
+      fi
+    fi
+  fi
+  REALIP_CIDRS="$REALIP_DETECTED"
+  if [ -z "$REALIP_CIDRS" ]; then
+    warn "could not detect client-IP trust ranges; keeping the placeholder range in infra/k8s/overlays/production/nginx-realip.yaml — set it for your cluster (or pass --realip-cidrs), otherwise every client shares one rate-limit bucket"
+  fi
+fi
+
+USE_PATCH_DIR=false
+if [ -n "$STORAGE_CLASS" ] || [ -n "$REALIP_CIDRS" ] || [ -n "$RUNTIME_NODE_CIDRS" ]; then
+  USE_PATCH_DIR=true
+  PATCH_DIR="$(mktemp -d "$ROOT_DIR/.k8s-setup.XXXXXX")"
+  mkdir -p "$PATCH_DIR"
+  {
+    cat <<EOF
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../infra/k8s/overlays/$MODE
+patches:
+EOF
+    if [ -n "$STORAGE_CLASS" ]; then
+      cat <<EOF
+- target:
+    kind: PersistentVolumeClaim
+  patch: |-
+    - op: add
+      path: /spec/storageClassName
+      value: $STORAGE_CLASS
+EOF
+    fi
+    if [ -n "$REALIP_CIDRS" ]; then
+      echo "- path: nginx-realip-patch.yaml"
+    fi
+    if [ -n "$RUNTIME_NODE_CIDRS" ]; then
+      cat <<'EOF'
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: chronoverse-runtime-agent-postgres
+  path: runtime-agent-postgres-network-policy-patch.yaml
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: chronoverse-runtime-agent-telemetry
+  path: runtime-agent-telemetry-network-policy-patch.yaml
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: chronoverse-frontend
+  path: chronoverse-frontend-network-policy-patch.yaml
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: chronoverse-kubelet-probes
+  path: chronoverse-kubelet-probes-network-policy-patch.yaml
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: chronoverse-egress
+  path: chronoverse-egress-network-policy-patch.yaml
+EOF
+    fi
+  } > "$PATCH_DIR/kustomization.yaml"
+  if [ -n "$REALIP_CIDRS" ]; then
+    {
+      echo "apiVersion: v1"
+      echo "kind: ConfigMap"
+      echo "metadata:"
+      echo "  name: nginx-realip-config"
+      echo "data:"
+      echo "  realip.conf: |"
+      echo "    # Auto-generated by scripts/k8s/setup.sh from the cluster's node pod CIDRs."
+      for cidr in $REALIP_CIDRS; do
+        echo "    set_real_ip_from $cidr;"
+      done
+      echo "    real_ip_header X-Forwarded-For;"
+      echo "    real_ip_recursive on;"
+    } > "$PATCH_DIR/nginx-realip-patch.yaml"
+  fi
+  if [ -n "$RUNTIME_NODE_CIDRS" ]; then
+    {
+      cat <<'EOF'
+- op: replace
+  path: /spec/ingress/0/from
+  value:
+  - podSelector: {}
+EOF
+      for cidr in $RUNTIME_NODE_CIDRS; do
+        echo "  - ipBlock:"
+        echo "      cidr: $cidr"
+      done
+    } > "$PATCH_DIR/runtime-agent-postgres-network-policy-patch.yaml"
+    cp "$PATCH_DIR/runtime-agent-postgres-network-policy-patch.yaml" \
+      "$PATCH_DIR/runtime-agent-telemetry-network-policy-patch.yaml"
+    # The frontend policy keeps its node rule at ingress index 0 and admits
+    # pod-network ingress controllers after it, so replacing only the node
+    # rule leaves that selector intact.
+    cp "$PATCH_DIR/runtime-agent-postgres-network-policy-patch.yaml" \
+      "$PATCH_DIR/chronoverse-frontend-network-policy-patch.yaml"
+    # The probes policy admits node addresses only: no podSelector peer,
+    # so pod traffic to the upstreams stays restricted to nginx.
+    {
+      cat <<'EOF'
+- op: replace
+  path: /spec/ingress/0/from
+  value:
+EOF
+      for cidr in $RUNTIME_NODE_CIDRS; do
+        echo "  - ipBlock:"
+        echo "      cidr: $cidr"
+      done
+    } > "$PATCH_DIR/chronoverse-kubelet-probes-network-policy-patch.yaml"
+    {
+      cat <<'EOF'
+- op: replace
+  path: /spec/egress/0/to
+  value:
+EOF
+      for cidr in $RUNTIME_NODE_CIDRS; do
+        echo "  - ipBlock:"
+        echo "      cidr: $cidr"
+      done
+    } > "$PATCH_DIR/chronoverse-egress-network-policy-patch.yaml"
+  fi
+  KUSTOMIZE_DIR="$PATCH_DIR"
+fi
+
+if [ "$SKIP_APPLY" = true ]; then
+  info "Skipping manifest apply"
+  exit 0
+fi
+
+delete_bootstrap_jobs
+
+render_manifests() {
+  kubectl_cmd kustomize --load-restrictor=LoadRestrictionsNone "$KUSTOMIZE_DIR" |
+    sed "s#ghcr.io/hitesh22rana/chronoverse/\([^:[:space:]]*\):latest#ghcr.io/hitesh22rana/chronoverse/\1:$CHRONOVERSE_IMAGE_TAG#g"
+}
+
+if [ "$DRY_RUN" = true ]; then
+  info "Running dry-run apply for $MODE"
+  render_manifests | kubectl_cmd apply --dry-run=client --validate=false -f -
+else
+  info "Applying $MODE overlay"
+  render_manifests | kubectl_cmd apply -f -
+
+  # ConfigMap volume updates reach the mounted file only via kubelet sync,
+  # and nginx never re-reads configuration on its own. When the realip trust
+  # list changed, roll the nginx Deployment so the new ranges take effect
+  # immediately instead of trusting stale addresses indefinitely.
+  if [ -n "$REALIP_CIDRS" ]; then
+    info "Restarting nginx to apply the client-IP trust ranges"
+    kubectl_cmd -n "$NAMESPACE" rollout restart deployment/nginx
+    kubectl_cmd -n "$NAMESPACE" rollout status deployment/nginx --timeout=10m ||
+      warn "nginx rollout did not complete in time; check pod logs"
+  fi
+
+  wait_for_bootstrap_jobs
+  reconcile_keda_scaled_objects
+  wait_for_database_pooler
+  restart_runtime_daemonset
+  restart_application_deployments
+
+  if [ "$ROTATE_DOCKER_PROXY_CERTS" = true ]; then
+    info "Rotating Docker proxy certificates with overlapping CA trust"
+    rotation_args=(--namespace "$NAMESPACE")
+    if [ -n "$CONTEXT" ]; then
+      rotation_args+=(--context "$CONTEXT")
+    fi
+    "$ROOT_DIR/scripts/k8s/rotate-docker-proxy-certs.sh" "${rotation_args[@]}"
+  fi
+
+  KUBECTL_CONTEXT_PREFIX=""
+  if [ -n "$CONTEXT" ]; then
+    KUBECTL_CONTEXT_PREFIX="--context $CONTEXT "
+  fi
+  cat <<EOF
+
+Chronoverse Kubernetes resources were applied.
+
+Watch pod rollout:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE get pods -w
+
+Check jobs and daemonsets:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE get jobs,ds
+
+EOF
+  if [ "$MODE" = "local" ]; then
+    cat <<EOF
+Open the dashboard/API locally:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE port-forward svc/nginx 8080:80
+  http://localhost:8080
+
+Open LGTM locally:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE port-forward svc/lgtm 3000:3000
+  http://localhost:3000
+
+EOF
+  else
+    cat <<EOF
+Production access:
+  Chronoverse is exposed through the Kubernetes Ingress named chronoverse.
+  The default host is chronoverse.example.com; replace it with your domain and
+  point DNS to your ingress controller external address. The generated fallback
+  ingress TLS certificate is self-signed; use a trusted certificate before
+  exposing production traffic.
+
+Authentication cookies are issued for SERVER_HOST_URL. Do not use
+http://localhost port-forwarding as the normal production access URL unless you
+also override SERVER_HOST_URL, SERVER_FRONTEND_URL, and SERVER_ALLOWED_ORIGINS
+for a local-only smoke test.
+
+Inspect the production ingress:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE get ingress chronoverse
+
+Check the ingress controller address:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}get ingressclass
+  kubectl ${KUBECTL_CONTEXT_PREFIX}get svc -A | grep -E 'ingress|nginx'
+
+EOF
+  fi
+  cat <<EOF
+Check registered runtimes:
+  kubectl ${KUBECTL_CONTEXT_PREFIX}-n $NAMESPACE exec postgres-0 -- sh -c 'PGPASSWORD="\$POSTGRES_PASSWORD" psql -U "\$POSTGRES_USER" -d "\$POSTGRES_DB" -c "select id,node_name,docker_endpoint,status from runtime_nodes;"'
+EOF
+fi

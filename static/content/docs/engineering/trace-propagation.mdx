@@ -1,0 +1,37 @@
+# Trace propagation
+
+Chronoverse propagates distributed trace context across synchronous and asynchronous boundaries.
+
+## HTTP entry
+
+The server middleware extracts incoming context, starts the request span, and keeps trace identity available for downstream calls and structured logging.
+
+## gRPC boundaries
+
+Client interceptors inject trace metadata and server middleware extracts it before handling the RPC. Domain spans therefore remain connected to the original HTTP request or worker operation.
+
+## Kafka boundaries
+
+Producers inject trace context into record headers. Consumers extract that context before creating processing spans, connecting an asynchronous event back to the transaction or worker that published it.
+
+## Worker-created work
+
+When a worker emits a follow-up event, the current processing context is injected so the trace continues through multi-stage workflow, execution, logging, and analytics paths.
+
+## Export
+
+Services and workers export OpenTelemetry traces, metrics, and logs to the bundled LGTM collector over OTLP gRPC.
+
+Workflow and notification spans omit raw payload attributes. Consumer diagnostics
+omit raw broker values and whole analytics events, retaining broker/resource
+identifiers and error categories. Shared Kafka runner logs and span exceptions
+also omit processor error text without changing retry or commit decisions.
+Startup logs use the same non-serializing context field. The logging bridge receives context for trace
+correlation without serializing its values into console logs. Stored payloads
+and user-visible job logs are unaffected. Collector access, retention and exports
+remain operator-managed; previously collected telemetry is not removed.
+
+<Callout title="Propagation is correlation, not delivery">
+Trace context helps explain a distributed operation. Replay safety, outbox state, and leases remain the authoritative mechanisms for correctness.
+</Callout>
+

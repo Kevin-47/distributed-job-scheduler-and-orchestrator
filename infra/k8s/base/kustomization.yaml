@@ -1,0 +1,103 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chronoverse
+
+labels:
+- pairs:
+    app.kubernetes.io/part-of: chronoverse
+
+resources:
+- namespace.yaml
+- configmaps.yaml
+- network-policy.yaml
+- runtime-agent-postgres-network-policy.yaml
+- runtime-agent-telemetry-network-policy.yaml
+- docker-proxy.yaml
+- services.yaml
+- workloads.yaml
+- init-kafka-topics.yaml
+- nginx.yaml
+- ingress.yaml
+- pod-disruption-budgets.yaml
+- pgbouncer.yaml
+- kafka-scaling.yaml
+- keda-kafka-network-policy.yaml
+
+configMapGenerator:
+# Two ConfigMaps so each can be mounted as a directory (directory mounts
+# receive ConfigMap updates live; subPath mounts do not). Re-enabling the
+# default name hash additionally triggers a rollout whenever dashboard
+# content changes.
+- name: grafana-dashboards
+  files:
+  - chronoverse.json=grafana-dashboards/chronoverse.json
+- name: grafana-provisioning
+  files:
+  - chronoverse.yaml=grafana-dashboards/chronoverse.yaml
+  - defaults-off.yaml=grafana-dashboards/defaults-off.yaml
+
+patches:
+- target:
+    kind: Deployment
+    labelSelector: chronoverse.io/datastore-client=true
+  patch: |-
+    - op: add
+      path: /spec/template/metadata/labels/chronoverse.io~1datastore-client
+      value: "true"
+    - op: add
+      path: /spec/strategy
+      value:
+        type: RollingUpdate
+        rollingUpdate:
+          maxSurge: 0
+          maxUnavailable: 1
+- target:
+    kind: Deployment
+    labelSelector: chronoverse.io/certs=true
+  patch: |-
+    - op: add
+      path: /spec/template/spec/terminationGracePeriodSeconds
+      value: 30
+- target:
+    kind: Deployment
+    labelSelector: chronoverse.io/certs=true
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/securityContext
+      value:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+- target:
+    kind: Job
+    name: database-migration
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/securityContext
+      value:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+- target:
+    kind: Job
+    name: init-kafka-topics
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/securityContext
+      value:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault

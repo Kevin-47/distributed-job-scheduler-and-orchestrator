@@ -1,0 +1,165 @@
+GO_BIN?=$(shell pwd)/.bin
+PROTOC_GEN_GO_VERSION?=$(shell go list -m -f '{{.Version}}' google.golang.org/protobuf)
+PROTOC_GEN_GO_GRPC_VERSION?=v1.6.2
+export PATH := $(GO_BIN):$(PATH)
+PKG_PATH=github.com/hitesh22rana/chronoverse/internal/pkg/svc
+APP_VERSION?=v0.0.1
+
+.PHONY: generate
+generate:
+	@buf --version > /dev/null 2>&1 || (echo "buf is not installed. Please install buf by referring to https://docs.buf.build/installation" && exit 1)
+	@rm -rf pkg/proto && buf dep update && buf generate
+
+.PHONY: dependencies
+dependencies: generate
+	@go mod tidy -v
+
+.PHONY: lint
+lint: dependencies
+	@${GO_BIN}/golangci-lint run
+
+.PHONY: lint/fix
+lint/fix: dependencies
+	@${GO_BIN}/golangci-lint run --fix
+
+# Coverage is opt-in and rides along with the test runs that already gate the
+# build: make test/short COVERPROFILE=<file> instruments the same `go test`
+# invocation, no second run. COVERMODE defaults to atomic because -race needs
+# atomic counters, and both targets must agree for their profiles to merge.
+COVERMODE?=atomic
+# Discover each application tree after dependencies regenerate pkg/proto. A
+# package outside these trees is a stop, not a skip: otherwise a new tree lands
+# untested and CI stays green.
+GO_PACKAGES_REQUIRES=cmd internal pkg
+# go list can succeed without matching packages; reject empty trees too, then
+# reject any package ./... reports that no required tree covers, ignoring the
+# Go files node_modules carries. One line lets $(eval) capture the whole snapshot.
+GO_PACKAGES_DISCOVER=packages=''; for tree in $(GO_PACKAGES_REQUIRES); do found=$$(go list ./$$tree/...) || exit 1; if [ -z "$$found" ]; then printf 'make: Go package discovery failed: ./%s/... resolved no packages\n' "$$tree" >&2; exit 1; fi; packages="$$packages $$found"; done; packages=$$(printf '%s' "$$packages" | tr '\n' ' '); all=$$(go list ./...) || exit 1; for stray in $$(printf '%s\n' "$$all" | grep -v /node_modules/); do case " $$packages " in *" $$stray "*) ;; *) printf 'make: Go package discovery missed %s: add its tree to GO_PACKAGES_REQUIRES in the Makefile\n' "$$stray" >&2; exit 1 ;; esac; done; printf '%s' "$$packages"
+# Capture once per recipe for both package arguments and COVERPKG.
+define discover-go-packages
+$(eval GO_PACKAGES := $(shell $(GO_PACKAGES_DISCOVER)))
+endef
+GO_PACKAGES_REQUIRED=$(if $(strip $(GO_PACKAGES)),true,$(error Go package discovery failed))
+empty:=
+space:=$(empty) $(empty)
+comma:=,
+COVERPKG=$(subst $(space),$(comma),$(strip $(GO_PACKAGES)))
+COVERFLAGS=$(if $(COVERPROFILE),-covermode=$(COVERMODE) -coverprofile=$(COVERPROFILE) -coverpkg=$(COVERPKG))
+
+# Where the per-job profiles are staged before they are merged, outside
+# target/coverage, which crap_report.py clears between runs.
+COVERAGE_INPUTS=target/coverage-inputs
+UNIT_COVERPROFILE=$(COVERAGE_INPUTS)/unit/coverage.out
+INTEGRATION_COVERPROFILE=$(COVERAGE_INPUTS)/integration/coverage.out
+INTEGRATION_PARALLELISM?=1
+COMMAND_COVERAGE_DIR=$(abspath $(COVERAGE_INPUTS)/command-native)
+DASHBOARD_LCOV=dashboard/coverage/lcov.info
+STATIC_LCOV=static/coverage/lcov.info
+TOOLING_LCOV=$(COVERAGE_INPUTS)/tooling/lcov.info
+
+# Interpreter that has the pinned crapper installed (see docs/coverage.md).
+PYTHON?=python3
+
+# Merges the profiles the test jobs wrote and scores the handwritten sources.
+# Native process profiles supplement the test-driver profiles; no suite is rerun here.
+.PHONY: coverage/crap
+coverage/crap:
+	@set --; \
+	if [ -d "$(COMMAND_COVERAGE_DIR)" ]; then \
+		for profile in "$(COMMAND_COVERAGE_DIR)"/*/coverage.out; do \
+			[ -f "$$profile" ] || continue; \
+			set -- "$$@" --go-native "$$profile"; \
+		done; \
+	fi; \
+	$(PYTHON) scripts/coverage/crap_report.py \
+		--go-unit $(UNIT_COVERPROFILE) \
+		--go-integration $(INTEGRATION_COVERPROFILE) \
+		"$$@" \
+		--dashboard-lcov $(DASHBOARD_LCOV) \
+		$(if $(wildcard $(STATIC_LCOV)),--static-lcov $(STATIC_LCOV)) \
+		$(if $(wildcard $(TOOLING_LCOV)),--tooling-lcov $(TOOLING_LCOV))
+
+.PHONY: coverage/tooling
+coverage/tooling:
+	@$(PYTHON) -m coverage run -m unittest discover -s scripts/coverage -t scripts/coverage
+	@$(PYTHON) -m coverage lcov
+	@$(PYTHON) -m coverage json
+
+# Runs every unit suite with the race detector. Docker-backed integration
+# tests self-skip under -short and are covered by test/integration.
+.PHONY: test/short
+test/short: dependencies
+	@$(call discover-go-packages)$(GO_PACKAGES_REQUIRED)
+	@if [ -n "$(COVERPROFILE)" ]; then mkdir -p $(dir $(COVERPROFILE)); fi
+	@go test -race -short $(strip $(COVERFLAGS)) $(GO_PACKAGES)
+
+# Runs all Docker-backed suites (Testcontainers and direct-daemon tests) by
+# selecting every TestIntegration* test. Requires a running Docker daemon.
+# Give every package binary its own Ryuk session before Testcontainers initializes.
+# Keep local concurrency conservative; CI opts into bounded parallelism.
+# The explicit -timeout leaves headroom over Go's default 10m per-package
+# limit: the joblogs suite boots five containers plus sequential Eventually
+# windows.
+.PHONY: test/integration
+test/integration: export CHRONOVERSE_COMMAND_COVERAGE_DIR=$(if $(COVERPROFILE),$(COMMAND_COVERAGE_DIR))
+test/integration: dependencies
+	@$(call discover-go-packages)$(GO_PACKAGES_REQUIRED)
+	@if [ -n "$(COVERPROFILE)" ]; then mkdir -p $(dir $(COVERPROFILE)); rm -rf "$(COMMAND_COVERAGE_DIR)"; fi
+	@go test -p $(INTEGRATION_PARALLELISM) -race -v -count=1 -timeout=20m -exec '$(PYTHON) "$(abspath scripts/test/integration_exec.py)"' -run 'TestIntegration' $(strip $(COVERFLAGS)) $(GO_PACKAGES)
+
+.PHONY: k8s/setup
+k8s/setup:
+	@./scripts/k8s/setup.sh
+
+.PHONY: compose/validate
+compose/validate:
+	@./scripts/compose/validate.sh
+
+.PHONY: k8s/render/local
+k8s/render/local:
+	@kubectl kustomize infra/k8s/overlays/local
+
+.PHONY: k8s/render/production
+k8s/render/production:
+	@kubectl kustomize infra/k8s/overlays/production
+
+.PHONY: k8s/dry-run/local
+k8s/dry-run/local:
+	@kubectl apply --dry-run=client --validate=false -k infra/k8s/overlays/local
+
+.PHONY: k8s/dry-run/production
+k8s/dry-run/production:
+	@kubectl apply --dry-run=client --validate=false -k infra/k8s/overlays/production
+
+.PHONY: tools
+tools:
+	@mkdir -p ${GO_BIN}
+	@GOBIN=${GO_BIN} go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+	@grep _ tools.go | awk -F'"' '{print $$2}' | while read tool; do \
+		version=latest; \
+		if [ "$$tool" = "google.golang.org/protobuf/cmd/protoc-gen-go" ]; then version=${PROTOC_GEN_GO_VERSION}; fi; \
+		if [ "$$tool" = "google.golang.org/grpc/cmd/protoc-gen-go-grpc" ]; then version=${PROTOC_GEN_GO_GRPC_VERSION}; fi; \
+		GOBIN=${GO_BIN} go install "$$tool@$$version"; \
+	done
+
+.PHONY: mockgen
+mockgen: tools
+	@go generate -v ./...
+
+SERVICES := users-service workflows-service jobs-service notifications-service analytics-service scheduling-worker workflow-worker execution-worker runtime-agent joblogs-processor analytics-processor outbox-relay database-migration server
+BUILD_TARGETS := $(addprefix build/,$(SERVICES))
+RUN_TARGETS := $(addprefix run/,$(SERVICES))
+
+.PHONY: $(BUILD_TARGETS) $(RUN_TARGETS) build/all
+
+ISSUER = $*
+build/database-migration: ISSUER = server
+
+$(BUILD_TARGETS): build/%: dependencies
+	@CGO_ENABLED=0 go build -ldflags "-X '${PKG_PATH}.version=${APP_VERSION}' -X '${PKG_PATH}.name=$*' -X '${PKG_PATH}.authPrivateKeyPath=certs/issuers/$(ISSUER)/auth.ed' -X '${PKG_PATH}.authPublicKeyPath=certs/issuers/$(ISSUER)/auth.ed.pub'" -o ./.bin/$* ./cmd/$*
+
+build/all: $(BUILD_TARGETS)
+	@echo "All services and workers built successfully."
+
+$(RUN_TARGETS): run/%: build/%
+	@./.bin/$*

@@ -1,0 +1,37 @@
+# Jobs
+
+A job is scheduled work for a workflow and may have multiple execution attempts under the system retry policy. Jobs can be created by the scheduling worker or by an authenticated manual scheduling request.
+
+## Triggers
+
+- `AUTOMATIC` jobs are created when the scheduler finds a due workflow.
+- `MANUAL` jobs are created immediately through the public API.
+
+## Statuses
+
+Jobs move through `PENDING`, `QUEUED`, `RUNNING`, `COMPLETED`, `FAILED`, or `CANCELED`. State transitions are protected by workflow generation, dispatch attempt, current status, and, once claimed, a lease token.
+
+Failed and canceled jobs expose a normalized reason code and a user-safe message in list and detail responses. The reason is recorded atomically with the terminal status. Raw infrastructure diagnostics remain internal and are not copied into these fields.
+
+## Attempts and retries
+
+Infrastructure failures may release a job for a bounded retry. The dispatch attempt identifies the expected delivery, while job attempts expose how many execution attempts have occurred.
+
+User workload failures and system failures are handled differently so an invalid command does not receive the same recovery policy as a lost worker or unavailable Docker host.
+
+Docker-reported invalid Start configuration settles as `USER` / `EXECUTION_FAILED`.
+Generic server errors, including some invalid inherited image metadata, remain
+eligible for finite system retries and end as `SYSTEM_ERROR` at exhaustion.
+Reported wait errors cannot complete a job, even when a response carries a status.
+A normal received exit remains authoritative during canceled tail-log drain;
+independent earlier stream failures still determine retry policy. See
+[execution recovery](/docs/operations/recovery#job-execution) for error precedence,
+diagnostic limits and caller-versus-workload deadline behavior.
+
+Configured container execution timeouts and heartbeat request timeouts use `TIME_LIMIT_EXCEEDED`. Transport and infrastructure failures remain eligible for bounded system retries. Terminal records without a recognized reason code return `FAILURE_REASON_UNAVAILABLE` or `CANCELLATION_REASON_UNAVAILABLE`.
+
+## Execution ownership
+
+An execution worker must claim the job before starting a container. The jobs service returns a lease token, and that token is required to attach a container, renew ownership, complete, fail, cancel, or release the job.
+
+See [durable job leases](/docs/engineering/job-leases) for failure and recovery behavior.

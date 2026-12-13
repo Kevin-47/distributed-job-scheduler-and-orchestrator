@@ -1,0 +1,440 @@
+//nolint:testpackage // Tests fail-closed validation around the unexported network ensure helper.
+package container
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/client"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+func TestValidateWorkloadNetworkNameRejectsReservedModes(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"", " bridge", "bridge", "HOST", "none", "default", "nat", "container", "container:peer", platformNetwork} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := validateWorkloadNetworkName(name); status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("validateWorkloadNetworkName(%q) code = %s, want %s: %v", name, status.Code(err), codes.FailedPrecondition, err)
+			}
+		})
+	}
+}
+
+func TestValidateWorkloadNetworkNameRejectsProxyUnsafeNames(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{"foo:bar", "a@b", "net name", "-leading", "network/name"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := validateWorkloadNetworkName(name); status.Code(err) != codes.FailedPrecondition {
+				t.Fatalf("validateWorkloadNetworkName(%q) code = %s, want %s: %v", name, status.Code(err), codes.FailedPrecondition, err)
+			}
+		})
+	}
+}
+
+func TestValidateWorkloadNetworkNameAcceptsProxySafeNames(t *testing.T) {
+	t.Parallel()
+
+	for _, name := range []string{DefaultWorkloadNetwork, "Workloads_2.0", "1-network"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if err := validateWorkloadNetworkName(name); err != nil {
+				t.Fatalf("validateWorkloadNetworkName(%q) error = %v", name, err)
+			}
+		})
+	}
+}
+
+func TestValidateWorkloadNetworkRequiresIsolatedBridge(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		mutate func(*network.Inspect)
+	}{
+		{name: "isolated bridge"},
+		{name: "wrong bridge name breaks firewall match", mutate: func(n *network.Inspect) { n.Options[workloadNetworkBridgeNameOption] = "br-deadbeef1234" }},
+		{name: "unexpected name", mutate: func(n *network.Inspect) { n.Name = "other-workloads" }},
+		{name: "platform network", mutate: func(n *network.Inspect) { n.Name = platformNetwork }},
+		{name: "overlay driver", mutate: func(n *network.Inspect) { n.Driver = "overlay" }},
+		{name: "icc enabled", mutate: func(n *network.Inspect) { n.Options[workloadNetworkICCOption] = "true" }},
+		{name: "icc option absent", mutate: func(n *network.Inspect) { delete(n.Options, workloadNetworkICCOption) }},
+		{name: "wrong subnet bypasses firewall", mutate: func(n *network.Inspect) { n.IPAM.Config[0].Subnet = netip.MustParsePrefix("10.9.9.0/24") }},
+		{name: "ipam absent", mutate: func(n *network.Inspect) { n.IPAM.Config = nil }},
+		{name: "extra range bypasses firewall", mutate: func(n *network.Inspect) {
+			n.IPAM.Config = append(n.IPAM.Config, network.IPAMConfig{Subnet: netip.MustParsePrefix("10.9.9.0/24")})
+		}},
+		{name: "dual-stack bypasses firewall", mutate: func(n *network.Inspect) {
+			n.IPAM.Config = append(n.IPAM.Config, network.IPAMConfig{Subnet: netip.MustParsePrefix("fd00:dead:beef::/64")})
+		}},
+		{name: "ipv6 enabled bypasses firewall", mutate: func(n *network.Inspect) { n.EnableIPv6 = true }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			inspected := network.Inspect{
+				Name:   DefaultWorkloadNetwork,
+				Driver: "bridge",
+				Options: map[string]string{
+					workloadNetworkICCOption:        "false",
+					workloadNetworkBridgeNameOption: workloadNetworkBridgeName,
+				},
+				IPAM: network.IPAM{Config: []network.IPAMConfig{{Subnet: netip.MustParsePrefix(DefaultWorkloadSubnet)}}},
+			}
+			wantCode := codes.OK
+			if tt.mutate != nil {
+				tt.mutate(&inspected)
+				wantCode = codes.FailedPrecondition
+			}
+			w := &DockerWorkflow{workloadSubnet: DefaultWorkloadSubnet}
+			if err := w.validateWorkloadNetwork(DefaultWorkloadNetwork, &inspected); status.Code(err) != wantCode {
+				t.Fatalf("validateWorkloadNetwork() code = %s, want %s: %v", status.Code(err), wantCode, err)
+			}
+		})
+	}
+}
+
+func TestEnsureWorkloadNetworkValidatesExistingNetwork(t *testing.T) {
+	t.Parallel()
+
+	var createCalls atomic.Int32
+	workflow := newNetworkTestWorkflow(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			createCalls.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		writeDockerTestResponse(t, w, `{"Name":"chronoverse-workloads","Driver":"bridge",`+
+			`"Options":{"com.docker.network.bridge.enable_icc":"true","com.docker.network.bridge.name":"chronoverse-br"},`+
+			`"IPAM":{"Config":[{"Subnet":"198.18.247.0/24"}]}}`)
+	}))
+
+	err := workflow.ensureWorkloadNetwork(context.Background())
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ensureWorkloadNetwork() code = %s, want %s: %v", status.Code(err), codes.FailedPrecondition, err)
+	}
+	if got := createCalls.Load(); got != 0 {
+		t.Fatalf("network create calls = %d, want 0", got)
+	}
+}
+
+func TestEnsureWorkloadNetworkRejectsInvalidSubnetBeforeCreate(t *testing.T) {
+	t.Parallel()
+	workflow := newNetworkTestWorkflow(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("invalid subnet caused a mutating request: %s", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		writeDockerTestResponse(t, w, `{"message":"network not found"}`)
+	}))
+	workflow.workloadSubnet = "invalid CIDR"
+	if err := workflow.ensureWorkloadNetwork(t.Context()); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("invalid subnet error = %v", err)
+	}
+}
+
+func TestEnsureWorkloadNetworkValidatesCreatedNetwork(t *testing.T) {
+	t.Parallel()
+
+	var inspectCalls atomic.Int32
+	workflow := newNetworkTestWorkflow(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/networks/"):
+			if inspectCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				writeDockerTestResponse(t, w, `{"message":"network not found"}`)
+				return
+			}
+			writeDockerTestResponse(t, w, `{"Name":"chronoverse-workloads","Driver":"bridge",`+
+				`"Options":{"com.docker.network.bridge.enable_icc":"false","com.docker.network.bridge.name":"chronoverse-br"},`+
+				`"IPAM":{"Config":[{"Subnet":"198.18.247.0/24"}]}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/networks/create"):
+			body, readErr := io.ReadAll(r.Body)
+			if readErr != nil {
+				t.Errorf("read network create body: %v", readErr)
+			}
+			for _, want := range []string{`"Subnet":"198.18.247.0/24"`, `"com.docker.network.bridge.name":"chronoverse-br"`} {
+				if !strings.Contains(string(body), want) {
+					t.Errorf("network create body missing %s: %s", want, body)
+				}
+			}
+			w.WriteHeader(http.StatusCreated)
+			writeDockerTestResponse(t, w, `{"Id":"network-id"}`)
+		default:
+			t.Fatalf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+
+	if err := workflow.ensureWorkloadNetwork(context.Background()); err != nil {
+		t.Fatalf("ensureWorkloadNetwork() error = %v", err)
+	}
+	if got := inspectCalls.Load(); got != 2 {
+		t.Fatalf("network inspect calls = %d, want 2", got)
+	}
+}
+
+func TestEnsureWorkloadNetworkValidatesRaceWinner(t *testing.T) {
+	t.Parallel()
+
+	var inspectCalls atomic.Int32
+	workflow := newNetworkTestWorkflow(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/networks/"):
+			if inspectCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusNotFound)
+				writeDockerTestResponse(t, w, `{"message":"network not found"}`)
+				return
+			}
+			writeDockerTestResponse(t, w, `{"Name":"chronoverse-workloads","Driver":"bridge",`+
+				`"Options":{"com.docker.network.bridge.enable_icc":"true","com.docker.network.bridge.name":"chronoverse-br"},`+
+				`"IPAM":{"Config":[{"Subnet":"198.18.247.0/24"}]}}`)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/networks/create"):
+			w.WriteHeader(http.StatusConflict)
+			writeDockerTestResponse(t, w, `{"message":"network already exists"}`)
+		default:
+			t.Fatalf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+
+	err := workflow.ensureWorkloadNetwork(context.Background())
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("ensureWorkloadNetwork() code = %s, want %s: %v", status.Code(err), codes.FailedPrecondition, err)
+	}
+}
+
+func newNetworkTestWorkflow(t *testing.T, handler http.Handler) *DockerWorkflow {
+	t.Helper()
+
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+
+	cli, err := client.New(client.WithHost(server.URL), client.WithAPIVersion("1.51"))
+	if err != nil {
+		t.Fatalf("create Docker client: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cli.Close()
+	})
+
+	return &DockerWorkflow{Client: cli, workloadNetwork: DefaultWorkloadNetwork, workloadSubnet: DefaultWorkloadSubnet}
+}
+
+type networkLifecycleTestDaemon struct {
+	t                      *testing.T
+	networkExists          atomic.Bool
+	networkCreateCalls     atomic.Int32
+	containerCreateCalls   atomic.Int32
+	unsafeNetwork          bool
+	pruneDuringFirstCreate bool
+	failNetworkCreate      bool
+}
+
+func newNetworkLifecycleTestDaemon(t *testing.T, networkExists bool) *networkLifecycleTestDaemon {
+	t.Helper()
+
+	daemon := &networkLifecycleTestDaemon{t: t}
+	daemon.networkExists.Store(networkExists)
+
+	return daemon
+}
+
+func (d *networkLifecycleTestDaemon) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	switch {
+	case (r.Method == http.MethodGet || r.Method == http.MethodHead) && strings.HasSuffix(r.URL.Path, "/_ping"):
+		w.Header().Set("API-Version", "1.51")
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/networks/"):
+		d.handleNetworkInspect(w)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/networks/create"):
+		d.handleNetworkCreate(w)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/create"):
+		d.handleContainerCreate(w)
+	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/containers/container-1/start"):
+		w.WriteHeader(http.StatusInternalServerError)
+		writeDockerTestResponse(d.t, w, `{"message":"stop before runtime goroutines start"}`)
+	default:
+		d.t.Errorf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+		w.WriteHeader(http.StatusInternalServerError)
+	}
+}
+
+func (d *networkLifecycleTestDaemon) handleNetworkInspect(w http.ResponseWriter) {
+	if !d.networkExists.Load() {
+		w.WriteHeader(http.StatusNotFound)
+		writeDockerTestResponse(d.t, w, `{"message":"network chronoverse-workloads not found"}`)
+		return
+	}
+
+	icc := workloadNetworkICCOff
+	if d.unsafeNetwork {
+		icc = "true"
+	}
+	writeDockerTestResponse(d.t, w, `{"Name":"chronoverse-workloads","Driver":"bridge",`+
+		`"Options":{"`+workloadNetworkICCOption+`":"`+icc+`","com.docker.network.bridge.name":"chronoverse-br"},`+
+		`"IPAM":{"Config":[{"Subnet":"198.18.247.0/24"}]}}`)
+}
+
+func (d *networkLifecycleTestDaemon) handleNetworkCreate(w http.ResponseWriter) {
+	d.networkCreateCalls.Add(1)
+	if d.failNetworkCreate {
+		w.WriteHeader(http.StatusInternalServerError)
+		writeDockerTestResponse(d.t, w, `{"message":"network creation failed"}`)
+		return
+	}
+
+	d.networkExists.Store(true)
+	w.WriteHeader(http.StatusCreated)
+	writeDockerTestResponse(d.t, w, `{"Id":"net-1"}`)
+}
+
+func (d *networkLifecycleTestDaemon) handleContainerCreate(w http.ResponseWriter) {
+	createCall := d.containerCreateCalls.Add(1)
+	if d.pruneDuringFirstCreate && createCall == 1 {
+		// Model a prune after pre-create validation but before Docker resolves
+		// HostConfig.NetworkMode.
+		d.networkExists.Store(false)
+		w.WriteHeader(http.StatusNotFound)
+		writeDockerTestResponse(d.t, w, `{"message":"network chronoverse-workloads not found"}`)
+		return
+	}
+	if !d.networkExists.Load() {
+		d.t.Error("ContainerCreate called before the workload network was recreated")
+		w.WriteHeader(http.StatusNotFound)
+		writeDockerTestResponse(d.t, w, `{"message":"network chronoverse-workloads not found"}`)
+		return
+	}
+
+	w.WriteHeader(http.StatusCreated)
+	writeDockerTestResponse(d.t, w, `{"Id":"`+strings.Repeat("a", 64)+`","Warnings":null}`)
+}
+
+func networkCreateRequest() CreateRequest {
+	return CreateRequest{
+		Name: "cv-network-test", IntentID: "network-intent", JobID: "network-job", Attempt: 1,
+		Image: "alpine:3", Cmd: []string{"true"}, Timeout: time.Second,
+	}
+}
+
+func TestCreateRecreatesPrunedWorkloadNetwork(t *testing.T) {
+	daemon := newNetworkLifecycleTestDaemon(t, false)
+	workflow := newNetworkTestWorkflow(t, daemon)
+	id, err := workflow.Create(t.Context(), networkCreateRequest())
+	if err != nil || id != strings.Repeat("a", 64) {
+		t.Fatalf("Create: id=%q error=%v", id, err)
+	}
+	if daemon.networkCreateCalls.Load() != 1 || daemon.containerCreateCalls.Load() != 1 {
+		t.Fatalf("unexpected network/create calls: %d/%d", daemon.networkCreateCalls.Load(), daemon.containerCreateCalls.Load())
+	}
+}
+
+func TestCreateRejectsReplacedWorkloadNetwork(t *testing.T) {
+	daemon := newNetworkLifecycleTestDaemon(t, true)
+	daemon.unsafeNetwork = true
+	workflow := newNetworkTestWorkflow(t, daemon)
+	id, err := workflow.Create(t.Context(), networkCreateRequest())
+	if status.Code(err) != codes.Unavailable || id != "" || daemon.containerCreateCalls.Load() != 0 {
+		t.Fatalf("unsafe network was used: id=%q creates=%d error=%v", id, daemon.containerCreateCalls.Load(), err)
+	}
+}
+
+func TestCreateDoesNotRetryWhenNetworkIsPrunedDuringCreate(t *testing.T) {
+	daemon := newNetworkLifecycleTestDaemon(t, true)
+	daemon.pruneDuringFirstCreate = true
+	workflow := newNetworkTestWorkflow(t, daemon)
+	id, err := workflow.Create(t.Context(), networkCreateRequest())
+	if status.Code(err) != codes.Unavailable || id != "" || daemon.containerCreateCalls.Load() != 1 || daemon.networkCreateCalls.Load() != 0 {
+		t.Fatalf("uncertain Create was replayed: id=%q creates=%d repairs=%d error=%v", id, daemon.containerCreateCalls.Load(), daemon.networkCreateCalls.Load(), err)
+	}
+}
+
+func TestCreateReturnsWorkloadNetworkRecreationFailure(t *testing.T) {
+	daemon := newNetworkLifecycleTestDaemon(t, false)
+	daemon.failNetworkCreate = true
+	workflow := newNetworkTestWorkflow(t, daemon)
+	id, err := workflow.Create(t.Context(), networkCreateRequest())
+	if status.Code(err) != codes.Unavailable || id != "" || daemon.containerCreateCalls.Load() != 0 {
+		t.Fatalf("failed network repair sent Create: id=%q creates=%d error=%v", id, daemon.containerCreateCalls.Load(), err)
+	}
+}
+
+func TestNewDockerWorkflowMakesNoNetworkCalls(t *testing.T) {
+	networkCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.Header().Set("API-Version", "1.51")
+			writeDockerTestResponse(t, w, "OK")
+		case strings.Contains(r.URL.Path, "/networks/"):
+			networkCalls++
+			w.Header().Set("Content-Type", "application/json")
+			writeDockerTestResponse(t, w, `{"Name":"chronoverse-workloads","Driver":"bridge","Options":{"`+workloadNetworkICCOption+`":"false"}}`)
+		default:
+			t.Fatalf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	// No constructor touches the network: isolation is enforced in Execute, and
+	// lifecycle-only clients must construct even with a broken network.
+	w, err := NewDockerWorkflow(WithDockerHost(server.URL))
+	if err != nil {
+		t.Fatalf("NewDockerWorkflow() error = %v", err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	if networkCalls != 0 {
+		t.Fatalf("constructor made %d network calls, want 0", networkCalls)
+	}
+}
+
+func TestConstructorClosesClientOnHealthCheckFailure(t *testing.T) {
+	connClosed := make(chan struct{}, 8)
+
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/_ping") {
+			// Daemon unavailable: health check fails during construction.
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		t.Fatalf("unexpected Docker API request: %s %s", r.Method, r.URL.String())
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateClosed {
+			connClosed <- struct{}{}
+		}
+	}
+	server.Start()
+	t.Cleanup(server.Close)
+
+	w, err := NewDockerWorkflow(WithDockerHost(server.URL))
+	if err == nil {
+		t.Fatal("expected construction failure when the daemon is unavailable")
+	}
+	if w != nil {
+		t.Fatal("failed constructor must not return a client")
+	}
+
+	// The endpoint cache re-runs construction per claim: an unclosed client
+	// leaks one idle connection per attempt.
+	select {
+	case <-connClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ping connection was not closed after failed construction")
+	}
+}

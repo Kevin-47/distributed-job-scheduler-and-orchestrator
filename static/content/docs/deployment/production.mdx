@@ -1,0 +1,102 @@
+# Production deployment
+
+## Start
+
+```bash
+export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export CLICKHOUSE_PASSWORD="$(openssl rand -hex 24)"
+export MEILI_MASTER_KEY="$(openssl rand -hex 32)"
+export CRYPTO_SECRET="$(openssl rand -hex 16)"
+export SERVER_CSRF_HMAC_SECRET="$(openssl rand -hex 32)"
+export GF_SECURITY_ADMIN_PASSWORD="$(openssl rand -hex 24)"
+export KAFKA_SSL_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+export KAFKA_SSL_TRUSTSTORE_PASSWORD="$(openssl rand -hex 32)"
+COMPOSE_FILE=compose.prod.yaml scripts/compose/up.sh
+```
+
+Set all eight values in the shell or copy `.env.example` to `.env` and fill it.
+Persist them in your secret manager and reuse them across server restarts.
+`CRYPTO_SECRET` and `SERVER_CSRF_HMAC_SECRET` must be distinct. Startup rejects
+empty values and reused server secrets in any environment.
+
+For Kubernetes, use the setup script. It preserves valid, complete pre-created Secrets and generates missing bootstrap material:
+
+```bash
+scripts/k8s/setup.sh --mode production --context <context>
+```
+
+Production publishes:
+
+- Dashboard and proxied API through Nginx on port `80`.
+
+Grafana is not host-published by default (no port `3000`); use the opt-in Compose loopback override (`compose.grafana.yaml` → `127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000`) or `kubectl -n chronoverse port-forward svc/lgtm 3000:3000`.
+
+Per-IP rate limits assume nginx sees real client addresses. On Linux hosts Docker preserves client IPs through published ports via DNAT; on Docker Desktop, published ports traverse the userland proxy (notably for IPv6), so nginx may see the gateway address instead and those clients aggregate into one rate-limit bucket.
+
+Kubernetes production is expected to be accessed through the configured Ingress
+host over HTTPS. Authentication cookies are scoped from `SERVER_HOST_URL`, so a
+plain `http://localhost` port-forward will not preserve login cookies when the
+server is configured for `https://chronoverse.example.com`.
+The production Ingress references `chronoverse-ingress-tls`; replace the
+generated self-signed fallback with a trusted certificate before exposing real
+traffic.
+
+Application services and infrastructure otherwise remain on Compose networks. The Compose production profile still represents one Docker runtime named `local-docker`. In Kubernetes, production is self-hosted: PostgreSQL, Redis, Kafka, ClickHouse, Meilisearch, services, workers, and runtime-agent run inside the cluster. Each Docker-capable node should run `runtime-agent` beside `docker-proxy` and register `tcp://$(NODE_IP):2376` via `hostNetwork` (`127.0.0.1:2376` health); workers can schedule anywhere and route Docker work through the runtime registry. Kubernetes setup generates `docker-proxy-ca`/`server`/`client-*` mTLS material plus `docker-proxy-auth` token. The proxy binds `:2376 ssl ... verify required` and enforces token + exact method/path allowlist via `WithDockerProxyTLS`/`WithDockerProxyToken`.
+
+## Database migrations and rollback
+
+Run `database-migration` before starting application services and confirm it
+completes successfully. Before schema-changing releases, take and verify backups
+and review compatibility with running services. Pause traffic and workers when
+the migration requires exclusive access or changes their expected schema.
+
+The migration executable applies upgrades only. Rollback requires reviewed down
+migrations in reverse dependency order or a verified backup restore. Keep affected
+services stopped until the schema and application versions are compatible, and
+account for data removed by down migrations.
+
+<SourceLink path="docs/operations.md">Migration and rollback operations</SourceLink>
+
+## Images
+
+Application images are pulled from `ghcr.io/hitesh22rana/chronoverse/*:latest`. Tagged releases are built for supported architectures by GitHub Actions.
+
+## Worker replicas
+
+The production profile declares replicated workers and resource reservations. Effective parallelism still depends on Kafka partitions, registered runtime capacity, Docker host capacity, database pools, and lease configuration.
+
+| Worker group | Services | Limit | Reservation |
+| --- | --- | --- | --- |
+| Low | `scheduling-worker`, `analytics-processor`, `outbox-relay` | `0.25` CPU, `512M` memory | `0.1` CPU, `256M` memory |
+| Mid | `workflow-worker`, `joblogs-processor` | `0.5` CPU, `2G` memory | `0.25` CPU, `1G` memory |
+| High | `execution-worker` | `2` CPU, `2G` memory | `1` CPU, `1G` memory |
+
+## Container lifecycle recovery
+
+Container creation uses durable per-attempt identity and single-use Create/Start
+permissions. Replacement execution waits for original-runtime cleanup evidence;
+runtime heartbeats retain unresolved capacity holds. Discovery continues after
+source deletion, and infrastructure faults use bounded system retries.
+
+Quarantine requires operator repair and generation-fenced redrive. Cleanup redrive
+also requires a repair reason and records the authenticated principal, timestamp
+and generation change. Durable cleanup gauges expose quarantined or overdue work.
+See [monitoring](/docs/operations/monitoring#container-cleanup-signals) and
+[recovery](/docs/operations/recovery#container-cleanup) for the operational procedure.
+Permanent loss of the original runtime can keep execution blocked: there is no force-run
+bypass, and cleanup evidence must not be expired merely by age. Execution and
+cleanup roles need the proxy's daemon-identity read permission; workflow workers
+remain unable to list, inspect or start containers.
+
+<SourceLink path="docs/operations.md">Container reconciliation, cleanup and recovery operations</SourceLink>
+
+## Required hardening
+
+- Replace database and Meilisearch credentials.
+- Manage certificates and private keys with environment-specific controls.
+- Pre-create Kubernetes Secrets when you need operator-owned credentials or certificates; otherwise the setup script generates missing bootstrap material and never overwrites valid, complete existing Secrets.
+- Configure the public host URL, allowed origins, secure cookies, and same-site policy.
+- Pin reviewed image tags instead of relying on mutable `latest` in controlled environments.
+- Restrict access to the LGTM dashboard.
+- Restrict Docker proxy `:2376` on node IPs (`hostNetwork` bypasses pod `NetworkPolicy`) to trusted Chronoverse traffic at infra layer (node firewall / security group / CNI host policy) in addition to mTLS `verify required` + `docker-proxy-auth` token + exact allowlist.
+- Define backup, restore, and retention procedures for PostgreSQL and ClickHouse.

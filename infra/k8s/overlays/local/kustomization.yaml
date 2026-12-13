@@ -1,0 +1,1806 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: chronoverse
+
+resources:
+- ../../base
+- storage.yaml
+- infrastructure.yaml
+- cert-bootstrap.yaml
+- bootstrap-rbac.yaml
+
+replicas:
+- name: pgbouncer
+  count: 1
+- name: analytics-processor
+  count: 1
+- name: analytics-service
+  count: 1
+- name: dashboard
+  count: 1
+- name: execution-worker
+  count: 1
+- name: joblogs-processor
+  count: 1
+- name: jobs-service
+  count: 1
+- name: nginx
+  count: 1
+- name: notifications-service
+  count: 1
+- name: outbox-relay
+  count: 1
+- name: scheduling-worker
+  count: 1
+- name: server
+  count: 1
+- name: users-service
+  count: 1
+- name: workflow-worker
+  count: 1
+- name: workflows-service
+  count: 1
+
+configMapGenerator:
+- name: postgres-connection-config
+  behavior: merge
+  literals:
+  - POSTGRES_HOST=postgres
+  - POSTGRES_PORT=5432
+  - POSTGRES_TLS_ENABLED=true
+- name: redis-connection-config
+  behavior: merge
+  literals:
+  - REDIS_HOST=redis
+  - REDIS_PORT=6379
+  - REDIS_TLS_ENABLED=true
+- name: clickhouse-connection-config
+  behavior: merge
+  literals:
+  - CLICKHOUSE_HOSTS=clickhouse:9440
+  - CLICKHOUSE_USERNAME=chronoverse-client
+  - CLICKHOUSE_TLS_ENABLED=true
+- name: meilisearch-connection-config
+  behavior: merge
+  literals:
+  - MEILISEARCH_URI=https://meilisearch:7700
+  - MEILISEARCH_TLS_ENABLED=true
+- name: kafka-connection-config
+  behavior: merge
+  literals:
+  - KAFKA_BROKERS=kafka:9094
+- name: server-config
+  behavior: merge
+  literals:
+  - SERVER_HOST_URL=http://localhost
+  - SERVER_FRONTEND_URL=http://localhost
+  - SERVER_ALLOWED_ORIGINS=http://localhost,http://localhost:3000,
+
+patches:
+- path: nginx-realip.yaml
+- target:
+    kind: Deployment
+    name: pgbouncer
+  patch: |-
+    # volumes/2 in the base pgbouncer Deployment is the certs volume; assert
+    # the name so a base reorder fails loudly instead of silently rewriting
+    # the wrong slot.
+    - op: test
+      path: /spec/template/spec/volumes/2/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/volumes/2
+      value:
+        name: certs
+        persistentVolumeClaim:
+          claimName: certs-pvc
+- target:
+    kind: Job
+    name: init-postgres-app-role
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers
+      value:
+      - name: wait-for-certs
+        image: alpine:3.24.2
+        command: ["sh", "-c", "until [ -f /certs/ca/ca.crt ] && [ -f /certs/clients/client.crt ] && [ -f /certs/clients/client.key ] && [ -f /certs/postgres/postgres.crt ] && [ -f /certs/postgres/postgres.key ]; do echo waiting for local postgres certificates; sleep 2; done"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/volumes/0
+      value:
+        name: certs
+        persistentVolumeClaim:
+          claimName: certs-pvc
+- target:
+    kind: DaemonSet
+    labelSelector: chronoverse.io/client-certs=true
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers
+      value:
+      - name: wait-for-certs
+        image: alpine:3.24.2
+        command: ["sh", "-c", "until [ -f /certs/ca/ca.crt ] && [ -f /certs/clients/client.crt ] && [ -f /certs/clients/client.key ] && [ -f /trusted.json ]; do echo waiting for local certificates; sleep 2; done"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+        - name: auth-certs
+          mountPath: /trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+    # certs sits at index 4 in the base DaemonSet (after docker-socket,
+    # docker-proxy-config, and the two isolated Docker proxy identities); keep
+    # this patch aligned with the base volume order. The test op guards
+    # against silent reordering.
+    - op: test
+      path: /spec/template/spec/volumes/4/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/volumes/4
+      value:
+        name: certs
+        persistentVolumeClaim:
+          claimName: certs-pvc
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: auth-certs
+        persistentVolumeClaim:
+          claimName: auth-certs-pvc
+- target:
+    kind: DaemonSet
+    name: docker-proxy
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/4/name
+      value: certs
+    - op: test
+      path: /spec/template/spec/containers/1/name
+      value: runtime-agent
+    - op: replace
+      path: /spec/template/spec/containers/1/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed
+          subPath: issuers/runtime-agent/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+        - name: docker-proxy-runtime-client-certs
+          mountPath: /docker-proxy-certs
+          readOnly: true
+- target:
+    kind: Deployment
+    labelSelector: chronoverse.io/certs=true
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers
+      value:
+      - name: wait-for-certs
+        image: alpine:3.24.2
+        command: ["sh", "-c", "until [ -f /trusted.json ] && [ -f /certs/ca/ca.crt ] && [ -f /certs/clients/client.crt ]; do echo waiting for local certificates; sleep 2; done"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+        - name: auth-certs
+          mountPath: /trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/volumes/0
+      value:
+        name: certs
+        persistentVolumeClaim:
+          claimName: certs-pvc
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: auth-certs
+        persistentVolumeClaim:
+          claimName: auth-certs-pvc
+- target:
+    kind: Deployment
+    name: server
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed
+          subPath: issuers/server/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: users-service
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed
+          subPath: issuers/users-service/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/users-service
+          subPath: users-service
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: workflows-service
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed
+          subPath: issuers/workflows-service/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/workflows-service
+          subPath: workflows-service
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: jobs-service
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed
+          subPath: issuers/jobs-service/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/jobs-service
+          subPath: jobs-service
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: notifications-service
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed
+          subPath: issuers/notifications-service/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/notifications-service
+          subPath: notifications-service
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: analytics-service
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed
+          subPath: issuers/analytics-service/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/analytics-service
+          subPath: analytics-service
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: scheduling-worker
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed
+          subPath: issuers/scheduling-worker/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: workflow-worker
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed
+          subPath: issuers/workflow-worker/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+        - name: docker-proxy-certs
+          mountPath: /docker-proxy-certs
+          readOnly: true
+- target:
+    kind: Deployment
+    name: execution-worker
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed
+          subPath: issuers/execution-worker/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+        - name: docker-proxy-certs
+          mountPath: /docker-proxy-certs
+          readOnly: true
+- target:
+    kind: Deployment
+    name: joblogs-processor
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed
+          subPath: issuers/joblogs-processor/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: analytics-processor
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed
+          subPath: issuers/analytics-processor/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Deployment
+    name: outbox-relay
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed
+          subPath: issuers/outbox-relay/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Job
+    name: database-migration
+  patch: |-
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts
+      value:
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed
+          subPath: issuers/server/auth.ed
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/server/auth.ed.pub
+          subPath: issuers/server/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/users-service/auth.ed.pub
+          subPath: issuers/users-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflows-service/auth.ed.pub
+          subPath: issuers/workflows-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/jobs-service/auth.ed.pub
+          subPath: issuers/jobs-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/notifications-service/auth.ed.pub
+          subPath: issuers/notifications-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-service/auth.ed.pub
+          subPath: issuers/analytics-service/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/scheduling-worker/auth.ed.pub
+          subPath: issuers/scheduling-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/workflow-worker/auth.ed.pub
+          subPath: issuers/workflow-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/execution-worker/auth.ed.pub
+          subPath: issuers/execution-worker/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/runtime-agent/auth.ed.pub
+          subPath: issuers/runtime-agent/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/joblogs-processor/auth.ed.pub
+          subPath: issuers/joblogs-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/analytics-processor/auth.ed.pub
+          subPath: issuers/analytics-processor/auth.ed.pub
+          readOnly: true
+        - name: auth-certs
+          mountPath: /certs/issuers/outbox-relay/auth.ed.pub
+          subPath: issuers/outbox-relay/auth.ed.pub
+          readOnly: true
+        - name: certs
+          mountPath: /certs/ca
+          subPath: ca
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clients
+          subPath: clients
+          readOnly: true
+        - name: certs
+          mountPath: /certs/postgres
+          subPath: postgres
+          readOnly: true
+        - name: certs
+          mountPath: /certs/redis
+          subPath: redis
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse
+          subPath: clickhouse
+          readOnly: true
+        - name: certs
+          mountPath: /certs/kafka
+          subPath: kafka
+          readOnly: true
+        - name: certs
+          mountPath: /certs/meilisearch
+          subPath: meilisearch
+          readOnly: true
+        - name: certs
+          mountPath: /certs/clickhouse/clients
+          subPath: clickhouse/clients
+          readOnly: true
+- target:
+    kind: Job
+    name: database-migration
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers
+      value:
+      - name: wait-for-certs
+        image: alpine:3.24.2
+        command: ["sh", "-c", "until [ -f /trusted.json ] && [ -f /certs/ca/ca.crt ] && [ -f /certs/clients/client.crt ]; do echo waiting for local certificates; sleep 2; done"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+        - name: auth-certs
+          mountPath: /trusted.json
+          subPath: issuers/trusted.json
+          readOnly: true
+      - name: wait-for-datastores
+        # Use the postgres image so we get pg_isready/psql out of the box
+        # and can wait for both the TCP port and the chronoverse_app role
+        # (the latter is created by init-postgres-app-role, which runs in
+        # parallel and is required for the migration connection to succeed).
+        image: postgres:18.6-alpine3.24
+        command:
+        - sh
+        - -ec
+        - |
+          set -eu
+          first_clickhouse="${CLICKHOUSE_HOSTS%%,*}"
+          clickhouse_host="${first_clickhouse%%:*}"
+          clickhouse_port="${first_clickhouse##*:}"
+          if [ "$clickhouse_port" = "$first_clickhouse" ]; then clickhouse_port=9440; fi
+          export PGSSLMODE=verify-full
+          export PGSSLROOTCERT=/certs/ca/ca.crt PGSSLCERT=/certs/clients/client.crt PGSSLKEY=/certs/clients/client.key
+          until pg_isready -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB"; do echo "waiting for postgres at $POSTGRES_HOST:$POSTGRES_PORT"; sleep 2; done
+          # The migration connects as POSTGRES_USER (chronoverse_app), which
+          # is provisioned by init-postgres-app-role. Wait until the role
+          # exists; psql exits non-zero on a missing role.
+          until PGPASSWORD="$POSTGRES_PASSWORD" psql -h "$POSTGRES_HOST" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT 1" >/dev/null 2>&1; do
+            echo "waiting for postgres role $POSTGRES_USER"
+            sleep 2
+          done
+          until nc -z "$clickhouse_host" "$clickhouse_port"; do echo "waiting for clickhouse at $clickhouse_host:$clickhouse_port"; sleep 2; done
+        env:
+        # Migrations must run on the primary directly. golang-migrate's
+        # pg_advisory_lock/pg_advisory_unlock rely on a single session, and
+        # pgbouncer's transaction pool reassigns backend connections between
+        # statements, which would strand the lock and block subsequent runs.
+        - name: POSTGRES_HOST
+          value: postgres-primary
+        - name: POSTGRES_PORT
+          value: "5432"
+        envFrom:
+        - configMapRef:
+            name: clickhouse-connection-config
+        - secretRef:
+            name: postgres-app-secret
+        volumeMounts:
+        - name: certs
+          mountPath: /certs
+          readOnly: true
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: certs
+    - op: replace
+      path: /spec/template/spec/volumes/0
+      value:
+        name: certs
+        persistentVolumeClaim:
+          claimName: certs-pvc
+    - op: add
+      path: /spec/template/spec/volumes/-
+      value:
+        name: auth-certs
+        persistentVolumeClaim:
+          claimName: auth-certs-pvc
+- target:
+    kind: Job
+    name: init-kafka-topics
+  patch: |-
+    - op: add
+      path: /spec/template/spec/initContainers
+      value:
+      - name: wait-for-kafka-certs
+        image: alpine:3.24.2
+        command: ["sh", "-c", "until [ -f /etc/kafka/secrets/kafka.keystore.jks ] && [ -f /etc/kafka/secrets/kafka.truststore.jks ] && [ -f /etc/kafka/secrets/keystore_creds.txt ] && [ -f /etc/kafka/secrets/truststore_creds.txt ] && [ -f /etc/kafka/secrets/key_creds.txt ]; do echo waiting for kafka certificates; sleep 2; done"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 0
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: kafka-client-secrets
+          mountPath: /etc/kafka/secrets
+          subPath: kafka
+          readOnly: true
+    - op: test
+      path: /spec/template/spec/volumes/0/name
+      value: kafka-client-secrets
+    - op: replace
+      path: /spec/template/spec/volumes/0
+      value:
+        name: kafka-client-secrets
+        persistentVolumeClaim:
+          claimName: certs-pvc
+    - op: test
+      path: /spec/template/spec/containers/0/volumeMounts/0/name
+      value: kafka-client-secrets
+    - op: replace
+      path: /spec/template/spec/containers/0/volumeMounts/0
+      value:
+        name: kafka-client-secrets
+        mountPath: /etc/kafka/secrets
+        subPath: kafka
+        readOnly: true

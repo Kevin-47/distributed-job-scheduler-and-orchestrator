@@ -1,0 +1,494 @@
+# HTTP API
+
+The HTTP API is served by `server`. Development exposes it directly on
+`http://localhost:8080`. Production exposes it through Nginx under `/api/...`;
+for example, development `GET /workflows` maps to production
+`GET /api/workflows`.
+
+All non-auth application routes require a valid session cookie. Mutating routes
+also require CSRF validation. Browser clients get the session and CSRF cookies
+from login or registration.
+
+Internal cleanup attempts, completion receipts and administrative redrive use
+admin-authorized gRPC messages in [jobs.proto](../proto/jobs/jobs.proto), not public
+HTTP endpoints. Their repair reason and authenticated audit actor do not extend
+this document's public request/response schemas. See the
+[operations runbook](operations.md) for redrive and audit inspection.
+
+## Common Behavior
+
+### Headers
+
+- `Content-Type: application/json` for JSON request bodies.
+- `Idempotency-Key: <unique-key>` is required for retry-prone mutations:
+  - `POST /auth/register`
+  - `POST /workflows`
+  - `PUT /workflows/{workflow_id}`
+  - `POST /workflows/{workflow_id}/jobs/schedule`
+
+Use a stable idempotency key when retrying the same user action. Use a new key
+for a new action. Keys are valid UTF-8, contain 1–255 bytes after trimming only
+outer ASCII spaces, and cannot contain Unicode control characters. The same key
+and normalized request replays the successful result; changed input returns
+`409 Conflict`. A different key always represents a distinct command.
+
+Durable protocol operations are stable values:
+
+| Scope | Operation | Identity | Retention |
+|---|---|---|---|
+| `public` | `user.register` | HTTP header | 24 hours |
+| `user:<id>` | `workflow.create` | HTTP header | 24 hours |
+| `user:<id>` | `workflow.update:<workflow-id>` | HTTP header | 24 hours |
+| `user:<id>` | `job.schedule.manual:<workflow-id>` | HTTP header | 24 hours |
+| `workflow:<id>` | `job.schedule.automatic` | Event identity | Configurable, 14 days by default |
+| `user:<id>` | `notification.create` | Event identity | Configurable, 14 days by default |
+| `job:<id>` | `job.cancel` | Job termination identity | Configurable, 14 days by default |
+| `worker:<process-id>` | `job.claim` | Derived command | 24 hours |
+| `job:<id>` | `job.attach_container` | Random command | 24 hours |
+| `job:<id>` | `job.complete` | Random command | 24 hours |
+| `job:<id>` | `job.fail` | Random command | 24 hours |
+| `job:<id>` | `job.cancel_claimed` | Random command | 24 hours |
+| `job:<id>` | `job.release_for_retry` | Random command | 24 hours |
+| `worker:<process-id>` | `job.recover_expired_leases` | Random recovery wave | 24 hours |
+
+### Status Mapping
+
+The server maps gRPC errors to HTTP status codes. Important cases:
+
+- `400 Bad Request`: invalid input, invalid filters, missing idempotency key.
+- `401 Unauthorized`: missing or invalid session.
+- `403 Forbidden`: permission denied.
+- `404 Not Found`: resource not found.
+- `409 Conflict`: already exists or aborted operation.
+- `412 Precondition Failed`: state precondition failed, including disabled log
+  retention on retained log read/search routes. SSE stream-open failures are
+  sent as `event: error` frames after stream headers are written.
+- `429 Too Many Requests`: resource exhausted.
+- `503 Service Unavailable`: downstream service unavailable.
+- `504 Gateway Timeout`: the downstream RPC reported that its deadline expired.
+
+## Authentication
+
+### Register
+
+`POST /auth/register`
+
+Body:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "BlueFalcon$22Dances!"
+}
+```
+
+Creates the user, issues a session cookie, and returns `201 Created`. Emails are
+trimmed and lowercased; registration passwords need 8–72 characters with a
+zxcvbn score of at least 3 and must not match the bundled common-password dictionary.
+A replay
+returns the same account but always issues fresh authentication material.
+
+### Login
+
+`POST /auth/login`
+
+Body:
+
+```json
+{
+  "email": "user@example.com",
+  "password": "BlueFalcon$22Dances!"
+}
+```
+
+Issues a session cookie and returns `201 Created`.
+
+### Logout
+
+`POST /auth/logout`
+
+Deletes the session and CSRF cookies and returns `204 No Content`.
+ 
+### Validate Session
+
+`POST /auth/validate`
+
+Returns `200 OK` when the current session and CSRF token are valid.
+
+## Users
+
+### Get Current User
+
+`GET /users`
+
+Returns the current user's profile and preference data.
+
+### Update Current User
+
+`PUT /users`
+
+Body:
+
+```json
+{
+  "notification_preference": "ALL"
+}
+```
+
+Returns `204 No Content`. Only `notification_preference` (`ALERTS`, `ALL`, `NONE`) is accepted.
+
+## Workflows
+
+Workflow kinds:
+
+- `HEARTBEAT`: no execution logs and `log_retention` must be disabled.
+- `CONTAINER`: executes a container workload and may retain logs.
+
+Build statuses:
+
+- `QUEUED`
+- `STARTED`
+- `COMPLETED`
+- `FAILED`
+- `CANCELED`
+
+### List Workflows
+
+`GET /workflows`
+
+Query parameters:
+
+- `cursor`: pagination cursor.
+- `query`: text query, max 100 characters.
+- `kind`: `HEARTBEAT` or `CONTAINER`.
+- `build_status`: one of the build statuses above.
+- `terminated`: boolean string.
+- `interval_min`: minimum interval in minutes; `0` is treated as unset.
+- `interval_max`: maximum interval in minutes; `0` is treated as unset.
+
+Response includes `workflows` and `cursor`.
+
+### Create Workflow
+
+`POST /workflows`
+
+Requires `Idempotency-Key`.
+
+Body:
+
+```json
+{
+  "name": "nightly-report",
+  "payload": "{\"image\":\"alpine:latest\",\"cmd\":[\"echo\",\"hello\"]}",
+  "kind": "CONTAINER",
+  "interval": 60,
+  "max_consecutive_job_failures_allowed": 3,
+  "log_retention": true
+}
+```
+
+Fields:
+
+- `name`: display name, 1–255 characters.
+- `payload`: workflow-kind-specific JSON string.
+- `kind`: `HEARTBEAT` or `CONTAINER`.
+- `interval`: schedule interval in minutes.
+- `max_consecutive_job_failures_allowed`: failure threshold before workflow behavior changes.
+- `log_retention`: optional. `CONTAINER` defaults to retained logs when unset;
+  `HEARTBEAT` persists with retention disabled.
+
+Returns `201 Created` with the workflow ID.
+
+### Get Workflow
+
+`GET /workflows/{workflow_id}`
+
+Returns workflow fields including:
+
+- `id`
+- `name`
+- `payload`
+- `kind`
+- `build_status`
+- `interval`
+- `consecutive_job_failures_count`
+- `max_consecutive_job_failures_allowed`
+- `created_at`
+- `updated_at`
+- `terminated_at`
+- `log_retention`
+- `generation`
+
+### Update Workflow
+
+`PUT /workflows/{workflow_id}`
+
+Requires `Idempotency-Key`.
+
+Body:
+
+```json
+{
+  "name": "nightly-report",
+  "payload": "{\"image\":\"alpine:latest\",\"cmd\":[\"echo\",\"updated\"]}",
+  "interval": 120,
+  "max_consecutive_job_failures_allowed": 3
+}
+```
+
+Returns `204 No Content`.
+
+### Terminate Workflow
+
+`PATCH /workflows/{workflow_id}`
+
+Terminates the workflow and returns `204 No Content`.
+
+### Delete Workflow
+
+`DELETE /workflows/{workflow_id}`
+
+Deletes a terminated workflow and returns `204 No Content`. Active workflows or
+workflows with active jobs can fail with `412 Precondition Failed`. A missing or
+inaccessible workflow, or one concurrently reactivated during deletion, can
+return `404 Not Found`. An HTTP `504 Gateway Timeout` leaves the deletion outcome
+unknown.
+
+## Jobs
+
+Job statuses:
+
+- `PENDING`
+- `QUEUED`
+- `RUNNING`
+- `COMPLETED`
+- `FAILED`
+- `CANCELED`
+
+Job triggers:
+
+- `AUTOMATIC`
+- `MANUAL`
+
+### List Jobs
+
+`GET /workflows/{workflow_id}/jobs`
+
+Query parameters:
+
+- `cursor`: pagination cursor.
+- `status`: job status filter.
+- `trigger`: `AUTOMATIC` or `MANUAL`.
+
+Response includes `jobs` and `cursor`. Job entries include `attempts` in list
+responses. Failed and canceled entries also include `status_reason_code` and
+`status_reason_message` with a normalized, user-safe explanation.
+
+### Manual Schedule
+
+`POST /workflows/{workflow_id}/jobs/schedule`
+
+Requires `Idempotency-Key`.
+
+Schedules an immediate manual job and returns `201 Created` with the job ID.
+
+An accepted `scheduled_at` is normalized to UTC before storage, so an offset spelling
+denotes the instant it stands for rather than its own wall clock. The same applies to
+`next_attempt_at` on job release.
+
+### Get Job
+
+`GET /workflows/{workflow_id}/jobs/{job_id}`
+
+Returns:
+
+- `id`
+- `workflow_id`
+- `status`
+- `trigger`
+- `scheduled_at`, returned as a UTC instant
+- `started_at`
+- `completed_at`
+- `created_at`
+- `updated_at`
+- `status_reason_code` for failed and canceled jobs
+- `status_reason_message` for failed and canceled jobs
+
+For example:
+
+```json
+{
+  "id": "01900000-0000-7000-8000-000000000001",
+  "workflow_id": "01900000-0000-7000-8000-000000000002",
+  "status": "FAILED",
+  "status_reason_code": "TIME_LIMIT_EXCEEDED",
+  "status_reason_message": "Execution time limit exceeded"
+}
+```
+
+The reason fields are omitted for non-terminal and completed jobs. Older failed
+or canceled records whose cause cannot be determined safely return an
+unavailable reason. Raw diagnostic errors are never returned in these fields.
+
+Lease metadata such as lease tokens is internal to worker gRPC APIs and is not
+returned by the public HTTP job detail route.
+
+## Job Logs
+
+Log streams:
+
+- `stdout`
+- `stderr`
+- omit `stream` for all streams.
+
+Log APIs are available only when the workflow supports logs and log retention is
+enabled. `HEARTBEAT` workflows do not produce execution logs. If retention is
+disabled, retained log read/search routes return `412 Precondition Failed`; live
+SSE streams report the failure as an `event: error` frame. Stream and download
+failures return a generic `stream failed` message; details are logged
+server-side with the trace ID.
+
+### Get Logs
+
+`GET /workflows/{workflow_id}/jobs/{job_id}/logs`
+
+Query parameters:
+
+- `cursor`: pagination cursor.
+
+Returns retained logs from ClickHouse in descending sequence order: latest logs
+first, older logs on later cursor pages.
+
+### Search Logs
+
+`GET /workflows/{workflow_id}/jobs/{job_id}/logs/search`
+
+Query parameters:
+
+- `cursor`: pagination cursor.
+- `stream`: `stdout` or `stderr`.
+- `q`: message search text.
+
+If `q` is omitted, the route returns filtered retained logs by stream. If `q` is
+present, Meilisearch matches all of the first ten terms it identifies and
+allows typos. Terms after the tenth are ignored. Results are ordered by
+descending sequence number. Meilisearch-backed pages contain at most 999 rows.
+Continue while a cursor is present, even when a page is shorter because of the
+encoded response budget. A log whose highlights alone
+would put the encoded record over budget is returned as original text. If a
+Meilisearch response exceeds the 8 MiB decoded body limit, the service retries
+without highlights and reduces the page size if needed.
+
+### Download Raw Logs
+
+`GET /workflows/{workflow_id}/jobs/{job_id}/logs/raw`
+
+Query parameters:
+
+- `stream`: `stdout` or `stderr`. Omit to include all streams.
+- `q`: message search text. The same ten-term limit applies. The export omits highlight markers.
+
+The gateway sends `Cache-Control: no-store` on authenticated reads, including
+early errors and supported HEAD requests. Downloads require a terminal job
+(`COMPLETED`, `FAILED`, or `CANCELED`). The first page is authorized before
+success headers, and later pages recheck visibility. A supported HEAD request
+performs the terminal-job and first-page checks, then returns headers without
+reading further pages or writing a response body. Before streaming, downstream
+cancellation can return `408` if the connection is still open. Both ingress
+limits and downstream resource exhaustion can return `429`.
+
+The endpoint sends newline-terminated UTF-8 `application/x-ndjson` records in
+ascending sequence order. A `log` record carries `timestamp`, `sequence_num`,
+`stream`, `event_id`, and `message_raw`. Exactly one final `complete` record
+and clean EOF certify the cursor traversal, including an empty export.
+A late failure may send an `error` record. Reject that record, missing or
+duplicate completion, trailing records, and incomplete lines.
+
+The dashboard saves TXT, JSON, or JSONL after successful completion. TXT appends
+one newline to each raw message. JSON and JSONL save log data without protocol
+records and embed valid JSON messages without changing numeric tokens. The
+dashboard limits both the received NDJSON and the assembled file to 8 MiB.
+Use stream and text filters to narrow larger dashboard exports.
+
+### Stream Live Logs
+
+`GET /workflows/{workflow_id}/jobs/{job_id}/events`
+
+Streams Server-Sent Events for a running job. Production Nginx has a dedicated
+no-buffering proxy location for this route:
+
+`/api/workflows/{workflow_id}/jobs/{job_id}/events`
+
+After the SSE headers are sent, stream-open and stream-receive failures are sent
+as `event: error` frames on the `text/event-stream` response. For example, a
+non-running job or disabled log retention is reported as an SSE error event
+rather than an HTTP `412 Precondition Failed` response.
+
+## Notifications
+
+### List Notifications
+
+`GET /notifications`
+
+Query parameters:
+
+- `cursor`: pagination cursor.
+
+Returns notifications for the current user.
+
+### Mark Notifications Read
+
+`PUT /notifications`
+
+Body:
+
+```json
+{
+  "ids": ["notification-id"]
+}
+```
+
+Returns `204 No Content`.
+
+Duplicate IDs are ignored. Every distinct ID must exist and belong to the
+authenticated user; otherwise the request returns `404 Not Found` without
+changing any notification.
+
+## Analytics
+
+Both analytics routes can return `504 Gateway Timeout`. The analytics service's
+`GRPC_REQUEST_TIMEOUT` sets the per-request budget and defaults to 500 ms.
+
+### User Analytics
+
+`GET /analytics`
+
+Returns current-user lifetime aggregates:
+
+- `total_workflows`
+- `total_jobs`
+- `total_joblogs`
+- `total_job_execution_duration`
+- `workflow_kinds`: the same durable counters grouped by workflow kind
+- `top_workflows`: up to 10 workflows ranked by terminal job count; deleted
+  workflows retain their aggregate history and use the fallback name
+  `Deleted workflow`
+
+The Top 10 cap is enforced by the analytics service rather than by the
+dashboard.
+
+### Workflow Analytics
+
+`GET /analytics/{workflow_id}`
+
+Returns workflow aggregate totals:
+
+- `workflow_id`
+- `total_job_execution_duration`
+- `total_jobs`
+- `total_joblogs`
+
+These counters are lifetime aggregates. `total_joblogs` counts generated log
+events independently of whether their workflow retains log bodies. Disabling
+log retention prevents new entries from being stored and searched; it does not
+stop the generated-log counter or erase previously aggregated history.

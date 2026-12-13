@@ -1,0 +1,104 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+
+	_ "github.com/KimMachineGun/automemlimit"
+	_ "go.uber.org/automaxprocs"
+	"go.uber.org/zap"
+
+	"github.com/hitesh22rana/chronoverse/internal/app/joblogs"
+	"github.com/hitesh22rana/chronoverse/internal/config"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/clickhouse"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/kafka"
+	loggerpkg "github.com/hitesh22rana/chronoverse/internal/pkg/logger"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/meilisearch"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/postgres"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/redis"
+	svcpkg "github.com/hitesh22rana/chronoverse/internal/pkg/svc"
+	joblogsrepo "github.com/hitesh22rana/chronoverse/internal/repository/joblogs"
+	joblogssvc "github.com/hitesh22rana/chronoverse/internal/service/joblogs"
+)
+
+const (
+	ExitOk = iota
+	ExitError
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	ctx, cancel := svcpkg.Init()
+	defer cancel()
+
+	cfg, err := config.InitJobLogsProcessorConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+
+	rdb, err := redis.New(ctx, cfg.Redis.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer rdb.Close()
+
+	pg, err := postgres.New(ctx, cfg.Postgres.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer pg.Close()
+
+	cdb, err := clickhouse.New(ctx, cfg.ClickHouse.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer cdb.Close()
+
+	msdb, err := meilisearch.New(ctx, cfg.MeiliSearch.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer msdb.Close()
+
+	kafkaLifecycle := kafka.NewPartitionLifecycle()
+	kfk, err := kafka.New(ctx, cfg.Kafka.ClientConfig(),
+		kafka.WithConsumerGroup(cfg.Kafka.ConsumerGroup),
+		kafka.WithConsumeTopics(kafka.TopicJobLogs),
+		kafka.WithDisableAutoCommit(),
+		kafka.WithPartitionLifecycle(kafkaLifecycle),
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer kfk.Close()
+
+	repo := joblogsrepo.New(&joblogsrepo.Config{
+		BatchJobLogsSizeLimit:    cfg.JobLogsProcessorConfig.BatchJobLogsSizeLimit,
+		BatchJobLogsTimeInterval: cfg.JobLogsProcessorConfig.BatchJobLogsTimeInterval,
+	}, rdb, pg, cdb, msdb, kfk, kafkaLifecycle)
+	svc := joblogssvc.New(repo)
+	app := joblogs.New(ctx, svc)
+
+	loggerpkg.FromContext(ctx).Info(
+		"starting job",
+		loggerpkg.TraceContext(ctx),
+		zap.String("name", svcpkg.Info().GetName()),
+		zap.String("version", svcpkg.Info().GetVersion()),
+		zap.String("environment", cfg.Environment.Env),
+		zap.Int("gomaxprocs", runtime.GOMAXPROCS(0)),
+		zap.Int64("gomemlimit", debug.SetMemoryLimit(-1)),
+	)
+
+	return svcpkg.WorkerExitCode(ctx, app.Run(ctx), os.Stderr)
+}

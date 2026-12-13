@@ -1,0 +1,85 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"runtime/debug"
+
+	_ "github.com/KimMachineGun/automemlimit"
+	_ "go.uber.org/automaxprocs"
+	"go.uber.org/zap"
+
+	"github.com/hitesh22rana/chronoverse/internal/config"
+	loggerpkg "github.com/hitesh22rana/chronoverse/internal/pkg/logger"
+	"github.com/hitesh22rana/chronoverse/internal/pkg/postgres"
+	svcpkg "github.com/hitesh22rana/chronoverse/internal/pkg/svc"
+	runtimerepo "github.com/hitesh22rana/chronoverse/internal/repository/runtime"
+)
+
+const (
+	ExitOk = iota
+	ExitError
+)
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	ctx, cancel := svcpkg.Init()
+	defer cancel()
+
+	cfg, err := config.InitRuntimeAgentConfig()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+
+	pdb, err := postgres.New(ctx, cfg.Postgres.ClientConfig())
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+	defer pdb.Close()
+
+	health, err := newDockerHealthProvider(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to ping runtime Docker endpoint: %v\n", err)
+		return ExitError
+	}
+	defer svcpkg.CloseAndLog(ctx, health.Close, "failed to close Docker health checker")
+
+	repo := runtimerepo.New(runtimerepo.Config{
+		ID:             cfg.RuntimeAgentConfig.ID,
+		NodeName:       cfg.RuntimeAgentConfig.NodeName,
+		DockerEndpoint: cfg.RuntimeAgentConfig.DockerEndpoint,
+		MaxConcurrency: cfg.RuntimeAgentConfig.MaxConcurrency,
+	}, pdb)
+
+	loggerpkg.FromContext(ctx).Info(
+		"starting runtime agent",
+		zap.String("name", svcpkg.Info().GetName()),
+		zap.String("version", svcpkg.Info().GetVersion()),
+		zap.String("environment", cfg.Environment.Env),
+		zap.String("runtime_id", cfg.RuntimeAgentConfig.ID),
+		zap.String("node_name", cfg.RuntimeAgentConfig.NodeName),
+		zap.String("docker_health_endpoint", cfg.RuntimeAgentConfig.DockerHealthEndpoint),
+		zap.String("docker_advertised_endpoint", cfg.RuntimeAgentConfig.DockerEndpoint),
+		zap.Duration("heartbeat_interval", cfg.RuntimeAgentConfig.HeartbeatInterval),
+		zap.Int("gomaxprocs", runtime.GOMAXPROCS(0)),
+		zap.Int64("gomemlimit", debug.SetMemoryLimit(-1)),
+	)
+
+	if err := startRuntimeHeartbeats(ctx, repo, combinedHealthChecker{checkers: []dockerHealthChecker{
+		health,
+		firewallReadyChecker{path: cfg.RuntimeAgentConfig.FirewallReadyFile, maxAge: firewallReadyMaxAge},
+	}}, cfg.RuntimeAgentConfig.HeartbeatInterval); err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, err)
+		return ExitError
+	}
+
+	drainRuntime(ctx, repo)
+
+	return ExitOk
+}

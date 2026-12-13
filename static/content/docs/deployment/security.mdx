@@ -1,0 +1,83 @@
+# Certificates and security
+
+## Local certificate bootstrap
+
+`init-certs` generates a local CA, server certificates, client certificates, Kafka keystore and truststore material, and Ed25519 authentication keys in the shared certificate volume.
+
+The Kubernetes local overlay uses the same bootstrap idea through Jobs and a local certificate PVC. The production setup script creates missing Kubernetes Secrets for bootstrap material and preserves valid, complete operator-provided Secrets. PostgreSQL certificates cover the PgBouncer client endpoint (`postgres`) and direct backend endpoint (`postgres-primary`).
+
+## Encrypted infrastructure
+
+Compose enables TLS or mTLS for PostgreSQL, ClickHouse, Redis, Meilisearch, Kafka, and gRPC service connections. Kubernetes uses the same posture: data-store clients mount the generated or operator-provided client certificate, and PostgreSQL host connections require TLS plus a CA-verified client certificate.
+
+## Runtime certificate trust
+
+Go services verify certificates using the Go runtime with system roots or the
+configured private CA. The dashboard container and Node CI processes use
+`NODE_OPTIONS=--use-openssl-ca` with the operating system CA store. Preserve this
+option when adding other Node flags. `--use-system-ca` adds system roots to the
+bundled roots and does not provide the same system-only trust policy.
+
+Refresh the host CA store for Node commands running outside the project images;
+those processes do not inherit container settings. Rebuild images and restart
+processes after updating runtime or CA packages. Updating application packages
+alone does not refresh the runtime's certificate verifier. Keep private service
+CAs separate from public root-store maintenance and never disable TLS verification
+to work around trust errors.
+
+## Service authorization
+
+The HTTP gateway signs downstream authorization metadata. gRPC services validate that context in addition to transport identity.
+
+Each service signs JWTs with its own Ed25519 private key and a `kid` header. The gateway and every verifier mount only its own `certs/issuers/<issuer>/auth.ed` (0440, `fsGroup: 101` in Kubernetes) plus a shared `certs/issuers/trusted.json` bundle and the 13 public keys `certs/issuers/*/auth.ed.pub`; `Auth.ValidateToken` requires the `kid` and verifies the signature only against the matching bundle entry with issuer binding. New builds inject the per-issuer paths through `Makefile` ldflags (for example `certs/issuers/users-service/auth.ed`) and both Compose profiles generate the per-issuer keys and `trusted.json` in `init-certs` and mount only the calling service's private key plus the shared pubs/trusted bundle (and `certs/ca`/`certs/clients` for TLS). The previous whole-tree `./certs:/certs:ro` mount is removed, so a compromised service cannot read another issuer's private key, and startup is gated on the bundle. Infrastructure services (`postgres`, `redis`, `meilisearch`, `kafka`) mount only their own TLS subtrees and `ca`/`clients`, not the issuer keys. Kubernetes generates the same layout in `cert-bootstrap` and projects per-workload the bundle, the single `issuers/<svc>/auth.ed` private, and all `issuers/*/auth.ed.pub` via mounted volumes; the local overlay keeps issuer material on a dedicated `auth-certs-pvc`, separate from the TLS PVC mounted by infrastructure workloads. Rotation is graceful: `scripts/compose/rotate-auth-key.sh <issuer>` adds a new key alongside the old `kid` in the bundle, automatically using a privileged helper container (`docker run -v ./certs:/certs:rw alpine`) when the host operator (e.g. UID 1000) cannot write the `100:101 0440` bind-mounted keys. Verifiers reload the dual-key bundle before the signer switches to the new `kid` (`docker compose -f compose.prod.yaml up -d --no-deps --force-recreate <verifiers>` then `... <signer>`; `COMPOSE_FILE` is respected and `compose.yaml` does not exist), and the old `kid` is pruned after its 15-minute expiry window (all auth services restart to drop it); `make compose/validate` guards the wiring and rejects whole-tree `/certs` mounts.
+
+Internal Ed25519 JWT validation allows at most 30 seconds of clock skew for
+`nbf` and expiry checks so ordinary multi-node time differences do not reject a
+fresh token. Keep every Kubernetes node synchronized with a reliable time
+source; the bounded leeway is not a substitute for host time synchronization.
+
+## Browser security
+
+Sessions are stored in encrypted cookies. Mutating browser requests require CSRF validation, and token HMACs are compared in constant time. CORS origins and same-site behavior are configurable.
+
+For a public production endpoint, terminate HTTPS at your reverse proxy or load
+balancer and set `SERVER_HOST_URL` to the public HTTPS origin, even when the
+proxy forwards HTTP internally. Set `SERVER_ALLOWED_ORIGINS` to the dashboard's
+browser origin. The application derives `Secure` session/CSRF cookies and HSTS
+from that URL's scheme, not forwarded headers; HTTPS termination alone does not
+enable them. The dashboard requires HTTPS, or HTTP on localhost for
+development, and uses Web Locks and site storage to coordinate account changes
+across tabs. The HTTP API can still serve clients over plain HTTP, where any
+session cookies travel without transport encryption.
+
+<SourceLink path="docs/operations.md#public-https-and-session-cookies">HTTPS configuration and Compose override example</SourceLink>
+
+The HTTP API adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and an API-only Content Security Policy that disables resource loading and framing.
+
+## Docker access
+
+Execution components use an mTLS socket proxy with a narrow API surface instead of broad direct daemon access. A dedicated proxy CA, a generated high-entropy token, and exact certificate-subject ACLs authenticate and authorize three roles: runtime-agent can only ping/read version; workflow-worker can inspect/pull images and log/stop/delete containers for cancellation cleanup; execution-worker additionally receives container inspect/create/start/wait and network inspect/create. Unknown subjects and cross-role operations are denied. Workload containers never receive a token or certificate, and `/networks/*/connect` and `/networks/*/disconnect` are denied.
+
+Compose stores the proxy issuer, server identity, and each client role outside the shared `certs` tree and mounts only the exact role directory into a runtime service. Kubernetes uses separate projected volumes and non-root-readable `0440` role keys; the proxy server key is never mounted into runtime-agent. TLS clients reload the CA bundle and client keypair on every new handshake, which supports staged rotation without pinning cached clients to old files.
+
+Runtime-agent advertises the Docker proxy endpoint on TCP `2376`. Workers use the registered host and port directly; configure matching endpoints and mTLS credentials for each runtime.
+
+The runtime uses the two allowed network operations solely to guarantee the dedicated `chronoverse-workloads` isolation network exists (bridge driver, inter-container communication disabled) before any workload runs. It revalidates the network immediately before each container creation, recreates a safely pruned network, and fails closed if the network has been replaced with an unsafe configuration.
+
+Workload egress is filtered on the host: the bridge is pinned to a fixed subnet (`EXECUTION_WORKER_WORKLOAD_SUBNET`, default `198.18.247.0/24`) and a `workload-firewall` unit (Compose service, Kubernetes sidecar in the `docker-proxy` pod) drops host, private, link-local/metadata, special-use IPv4 (including `192.0.0.0/24`), and cluster destinations in both the forwarded and host-input packet paths, while public internet and DNS keep working. Admission is gated twice: the execution-worker starts only once the firewall reports healthy, and the runtime-agent withholds node registration while the firewall's ready marker is missing or stale. Shared-disk exhaustion stays operator-owned: there is no image-storage cap, prune job, or per-user image quota.
+
+<Callout title="Docker create remains privileged" type="warning">
+The execution-worker identity is node-root-equivalent if its private key and token are compromised because Docker container creation is not a tenant security boundary. Role authorization prevents runtime-agent and workflow-worker credentials from creating containers, but workflow cleanup credentials can still read logs and stop/delete any known container ID on a reachable runtime. Per-container authorization needs a purpose-built execution broker. Keep these workers trusted and use isolated or rootless runtime nodes when stronger blast-radius control is required.
+</Callout>
+
+## Production secrets
+
+Treat generated local material as a development convenience. Production should separately manage private keys, CA lifecycle, database credentials, Meilisearch master key, CSRF HMAC secret, encryption secret, hostnames, and certificate rotation. `CRYPTO_SECRET` and `SERVER_CSRF_HMAC_SECRET` must be persistent, distinct values; startup rejects empty or reused values.
+
+For Kubernetes, pre-create `chronoverse-server-security`, `chronoverse-auth`, `chronoverse-ca`, `chronoverse-ingress-tls`, `chronoverse-client-tls`, `chronoverse-service-tls`, `chronoverse-infra-tls`, `chronoverse-kafka-tls`, the `docker-proxy-ca`/`docker-proxy-server`/three `docker-proxy-client-*` Secrets, `postgres-secret`, `postgres-app-secret`, `clickhouse-secret`, and `meilisearch-secret` when you need to bring your own material. `postgres-secret` is restricted to PostgreSQL and role bootstrap; application workloads use the `chronoverse_app` non-superuser identity from `postgres-app-secret` through PgBouncer transaction pooling. Both PostgreSQL Secrets must name the same database; PgBouncer generates its single route from `postgres-app-secret.POSTGRES_DB`, and setup rejects mismatches or names unsafe for its configuration. The setup script validates complete pre-created server-security Secrets before preserving them. Internal TLS trust-chain and Docker proxy PKI Secrets are treated as atomic sets; partial material is rejected to avoid mixing certificates from different CAs. Ingress TLS is edge-facing and can be managed independently. Otherwise `scripts/k8s/setup.sh --mode production` generates missing fallback Secrets.
+
+Use `scripts/k8s/setup.sh --mode production --context <context> --rotate-docker-proxy-certs` for an overlapping-CA Kubernetes rotation after applying current manifests; the standalone `scripts/k8s/rotate-docker-proxy-certs.sh` performs the same rotation without an apply. For Compose, stop the stack, run `init-certs` once with `-e DOCKER_PROXY_ROTATE_CERTS=true`, and recreate the stack. Docker proxy clients mount their isolated role at `/docker-proxy-certs`, separately from the read-only `/certs` application-certificate mount; `make compose/validate` rejects nested read-only mount targets and incomplete role wiring. Both rotations are maintenance operations; the Kubernetes workflow stages old+new trust before replacing clients and server certificates.
+
+<Callout title="Do not expose development ports" type="warning">
+The development profile publishes databases and gRPC services for debugging. That topology is not the production security boundary.
+</Callout>

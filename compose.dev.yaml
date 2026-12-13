@@ -1,0 +1,2010 @@
+# Local-development profile only. Every host-published port binds 127.0.0.1 and
+# services use well-known default credentials — never expose this profile past
+# localhost / your firewall. Production uses compose.prod.yaml with
+# operator-provided secrets (${VAR:?} enforced).
+name: chronoverse
+services:
+  postgres:
+    image: postgres:18.6-alpine3.24
+    container_name: postgres
+    environment:
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+    ports:
+      - "127.0.0.1:5432:5432"
+    restart: on-failure
+    volumes:
+      - postgres:/var/lib/postgresql
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/postgres:/certs/postgres:ro
+      - ./certs/postgres/config:/etc/postgresql
+    command:
+      - "postgres"
+      - "-c"
+      - "config_file=/etc/postgresql/postgresql.conf"
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "psql 'host=0.0.0.0 user=primary dbname=postgres sslmode=verify-full sslrootcert=/certs/ca/ca.crt sslcert=/certs/clients/client.crt sslkey=/certs/clients/client.key' -c 'SELECT 1;'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.9.23.15
+    container_name: clickhouse
+    environment:
+      CLICKHOUSE_USER: chronoverse-client
+      CLICKHOUSE_PASSWORD: chronoverse
+    ports:
+      - "127.0.0.1:9440:9440"
+    restart: on-failure
+    volumes:
+      - clickhouse:/var/lib/clickhouse
+      - ./certs/clickhouse:/etc/clickhouse-server/certs:ro
+      - ./certs/ca/ca.crt:/etc/clickhouse-server/ca/ca.crt:ro
+      - ./certs/clickhouse/config:/etc/clickhouse-server/conf.d:ro
+      - ./certs/clickhouse/clients/config.xml:/etc/clickhouse-client/config.xml:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "clickhouse-client --secure --host=127.0.0.1 --port=9440 --user=chronoverse-client --password=chronoverse --query 'SELECT 1'",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  redis:
+    image: redis:8.10.2-alpine3.23
+    container_name: redis
+    ports:
+      - "127.0.0.1:6379:6379"
+    restart: on-failure
+    volumes:
+      - redis:/data
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/redis:/certs/redis:ro
+    command:
+      [
+        "--port 0",
+        "--tls-port 6379",
+        "--tls-cert-file /certs/redis/redis.crt",
+        "--tls-key-file /certs/redis/redis.key",
+        "--tls-ca-cert-file /certs/ca/ca.crt",
+        "--tls-auth-clients yes",
+      ]
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli --tls --cert /certs/clients/client.crt --key /certs/clients/client.key --cacert /certs/ca/ca.crt -p 6379 ping | grep PONG",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  meilisearch:
+    image: getmeili/meilisearch:v1.55.0
+    container_name: meilisearch
+    ports:
+      - "127.0.0.1:7700:7700"
+    restart: on-failure
+    environment:
+      MEILI_MASTER_KEY: 35b09c3c7b1001ed1fbed7db29a155d0201ab22d527b41bfba9003da7bb3b404
+      MEILI_SSL_AUTH_PATH: /certs/ca/ca.crt
+      MEILI_SSL_REQUIRE_AUTH: true
+      MEILI_SSL_CERT_PATH: /certs/meilisearch/meilisearch.crt
+      MEILI_SSL_KEY_PATH: /certs/meilisearch/meilisearch.key
+      MEILI_EXPERIMENTAL_DUMPLESS_UPGRADE: true
+    volumes:
+      - meilisearch:/meili_data
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/meilisearch:/certs/meilisearch:ro
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    healthcheck:
+      test: |
+        sh -c '
+          if [ -n "$$MEILI_SSL_AUTH_PATH" ] && [ -n "$$MEILI_SSL_CERT_PATH" ] && [ -n "$$MEILI_SSL_KEY_PATH" ]; then
+            curl --cert /certs/clients/client.crt --key /certs/clients/client.key --cacert "$$MEILI_SSL_AUTH_PATH" -f https://meilisearch:7700/health
+          else
+            curl -f http://meilisearch:7700/health
+          fi
+        '
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - chronoverse
+
+  kafka:
+    image: confluentinc/cp-kafka:8.3.1
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "127.0.0.1:9094:9094"
+      - "127.0.0.1:9093:9093"
+    restart: on-failure
+    environment:
+      KAFKA_KRAFT_MODE: "true"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: controller,broker
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: SSL://kafka:9094,CONTROLLER://kafka:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: SSL:SSL,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: SSL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_ADVERTISED_LISTENERS: SSL://kafka:9094
+
+      KAFKA_SSL_KEYSTORE_LOCATION: /etc/kafka/secrets
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka.keystore.jks
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: keystore_creds.txt
+      KAFKA_SSL_TRUSTSTORE_CREDENTIALS: truststore_creds.txt
+      KAFKA_SSL_KEY_CREDENTIALS: key_creds.txt
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets
+      KAFKA_SSL_TRUSTSTORE_FILENAME: kafka.truststore.jks
+      KAFKA_SSL_CLIENT_AUTH: required
+      KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.2,TLSv1.3
+      KAFKA_SSL_PROTOCOL: TLS
+
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+
+      # Ensure min ISR = 1 for single-broker
+      KAFKA_OFFSETS_TOPIC_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      KAFKA_MIN_INSYNC_REPLICAS: 1
+
+      KAFKA_CONFLUENT_BALANCER_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CLUSTER_LINK_METADATA_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_CLUSTER_LINK_METADATA_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_DURABILITY_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_TIER_METADATA_REPLICATION_FACTOR: 1
+      KAFKA_CONFLUENT_LICENSE_TOPIC_REPLICATION_FACTOR: 1
+
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      CLUSTER_ID: EDofQNqcSCa63isOyHHO9g
+    volumes:
+      - kafka:/var/lib/kafka/data
+      - ./certs/kafka:/etc/kafka/secrets:ro
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  init-kafka-topics:
+    image: confluentinc/cp-kafka:8.3.1
+    container_name: init-kafka-topics
+    environment:
+      KAFKA_BOOTSTRAP_SERVER: kafka:9094
+      KAFKA_TOPIC_REPLICATION_FACTOR: ${KAFKA_TOPIC_REPLICATION_FACTOR:-1}
+      KAFKA_WORKFLOWS_TOPIC_PARTITIONS: ${KAFKA_WORKFLOWS_TOPIC_PARTITIONS:-2}
+      KAFKA_JOBS_TOPIC_PARTITIONS: ${KAFKA_JOBS_TOPIC_PARTITIONS:-2}
+      KAFKA_JOB_LOGS_TOPIC_PARTITIONS: ${KAFKA_JOB_LOGS_TOPIC_PARTITIONS:-2}
+      KAFKA_ANALYTICS_TOPIC_PARTITIONS: ${KAFKA_ANALYTICS_TOPIC_PARTITIONS:-2}
+    volumes:
+      - ./certs/kafka:/etc/kafka/secrets:ro
+    tmpfs:
+      - /var/lib/kafka/data
+    entrypoint:
+      - bash
+      - -ec
+      - |
+        bootstrap_server="$${KAFKA_BOOTSTRAP_SERVER:-kafka:9094}"
+        replication_factor="$${KAFKA_TOPIC_REPLICATION_FACTOR:-1}"
+        client_config="/tmp/kafka-client.properties"
+
+        cat > "$$client_config" <<'PROPERTIES'
+        security.protocol=SSL
+        ssl.truststore.location=/etc/kafka/secrets/kafka.truststore.jks
+        ssl.truststore.password=chronoverse
+        ssl.keystore.location=/etc/kafka/secrets/kafka.keystore.jks
+        ssl.keystore.password=chronoverse
+        ssl.key.password=chronoverse
+        PROPERTIES
+
+        kafka_topics() {
+          kafka-topics --bootstrap-server "$$bootstrap_server" --command-config "$$client_config" "$$@"
+        }
+
+        require_positive_int() {
+          name="$$1"
+          value="$$2"
+
+          if ! [[ "$$value" =~ ^[0-9]+$$ ]] || (( value < 1 )); then
+            echo "$$name must be a positive integer, got: $$value" >&2
+            exit 1
+          fi
+        }
+
+        topic_partitions() {
+          topic="$$1"
+          description="$$(kafka_topics --describe --topic "$$topic" 2>/dev/null || true)"
+          if [[ -z "$$description" ]]; then
+            return 1
+          fi
+
+          while IFS= read -r line; do
+            if [[ "$$line" == *"PartitionCount:"* ]]; then
+              remainder="$${line#*PartitionCount: }"
+              printf '%s\n' "$${remainder%%[[:space:]]*}"
+              return 0
+            fi
+          done <<< "$$description"
+
+          return 1
+        }
+
+        create_or_update_topic() {
+          topic="$$1"
+          desired_partitions="$$2"
+
+          require_positive_int "partition count for $$topic" "$$desired_partitions"
+
+          if current_partitions="$$(topic_partitions "$$topic")"; then
+            if (( current_partitions < desired_partitions )); then
+              echo "Increasing topic $$topic partitions from $$current_partitions to $$desired_partitions"
+              kafka_topics --alter --topic "$$topic" --partitions "$$desired_partitions"
+            elif (( current_partitions > desired_partitions )); then
+              echo "Topic $$topic already has $$current_partitions partitions; Kafka cannot reduce it to $$desired_partitions"
+            else
+              echo "Topic $$topic already exists with $$current_partitions partitions"
+            fi
+            return
+          fi
+
+          echo "Creating topic $$topic with $$desired_partitions partitions"
+          kafka_topics --create --if-not-exists \
+            --topic "$$topic" \
+            --partitions "$$desired_partitions" \
+            --replication-factor "$$replication_factor"
+        }
+
+        require_positive_int "KAFKA_TOPIC_REPLICATION_FACTOR" "$$replication_factor"
+
+        echo "Waiting for Kafka at $$bootstrap_server"
+        until kafka_topics --list >/dev/null 2>&1; do
+          sleep 2
+        done
+
+        create_or_update_topic "workflows" "$${KAFKA_WORKFLOWS_TOPIC_PARTITIONS:-2}"
+        create_or_update_topic "jobs" "$${KAFKA_JOBS_TOPIC_PARTITIONS:-2}"
+        create_or_update_topic "job_logs" "$${KAFKA_JOB_LOGS_TOPIC_PARTITIONS:-2}"
+        create_or_update_topic "analytics" "$${KAFKA_ANALYTICS_TOPIC_PARTITIONS:-2}"
+
+        echo "Kafka topics are ready"
+    depends_on:
+      kafka:
+        condition: service_started
+    networks:
+      - chronoverse
+
+  lgtm:
+    image: grafana/otel-lgtm:0.37.0
+    container_name: lgtm
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_ADMIN_USER: ${GF_SECURITY_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:-chronoverse-local-grafana-password}
+    restart: on-failure
+    volumes:
+      - lgtm:/data
+      - ./infra/k8s/base/grafana-dashboards:/otel-lgtm/dashboards:ro
+      - ./infra/k8s/base/grafana-dashboards/chronoverse.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/chronoverse.yaml:ro
+      - ./infra/k8s/base/grafana-dashboards/defaults-off.yaml:/otel-lgtm/grafana/conf/provisioning/dashboards/grafana-dashboards.yaml:ro
+    ports:
+      - "127.0.0.1:4317:4317"
+    networks:
+      - chronoverse
+
+  docker-proxy:
+    image: haproxy:3.4.7-alpine3.24
+    container_name: docker-proxy
+    user: root
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./docker-proxy-certs/server:/certs/docker-proxy:ro
+      - ./compose/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    networks:
+      - chronoverse
+    command:
+      [
+        "sh",
+        "-ec",
+        "export DOCKER_PROXY_TOKEN=$(cat /certs/docker-proxy/token 2>/dev/null || echo ''); exec haproxy -W -db -f /usr/local/etc/haproxy/haproxy.cfg",
+      ]
+    depends_on:
+      init-certs:
+        condition: service_completed_successfully
+
+  # Host firewall for the workload bridge, same as prod (rules are scoped to
+  # the workload subnet only, so the shared dev daemon is otherwise untouched).
+  workload-firewall:
+    image: alpine:3.24.2
+    container_name: workload-firewall
+    network_mode: host
+    user: root
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./compose/firewall/workload-firewall.sh:/apply.sh:ro
+      - ./compose/firewall/workload-firewall-probe.sh:/probe.sh:ro
+      - firewall-state:/firewall
+    environment:
+      WORKLOAD_SUBNET: 198.18.247.0/24
+      WORKLOAD_BRIDGE_IF: chronoverse-br
+      CLUSTER_CIDRS: ${WORKLOAD_FIREWALL_CLUSTER_CIDRS:-}
+      READY_FILE: /firewall/ready
+    command: ["/bin/sh", "-c", "while true; do /apply.sh; sleep 60; done"]
+    healthcheck:
+      test: ["CMD", "/bin/sh", "/probe.sh"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    restart: unless-stopped
+
+  runtime-agent:
+    image: runtime-agent
+    container_name: runtime-agent
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 1
+      DOCKER_HOST: tcp://docker-proxy:2376
+      RUNTIME_AGENT_ID: local-docker
+      RUNTIME_AGENT_NODE_NAME: compose-local
+      RUNTIME_AGENT_DOCKER_ENDPOINT: tcp://docker-proxy:2376
+      RUNTIME_AGENT_DOCKER_HEALTH_ENDPOINT: tcp://docker-proxy:2376
+      RUNTIME_AGENT_HEARTBEAT_INTERVAL: 5s
+      RUNTIME_AGENT_MAX_CONCURRENCY: ${RUNTIME_AGENT_MAX_CONCURRENCY:-4}
+      RUNTIME_AGENT_FIREWALL_READY_FILE: /firewall/ready
+      DOCKER_PROXY_TLS_CA_FILE: /docker-proxy-certs/ca.crt
+      DOCKER_PROXY_TLS_CERT_FILE: /docker-proxy-certs/client.crt
+      DOCKER_PROXY_TLS_KEY_FILE: /docker-proxy-certs/client.key
+      DOCKER_PROXY_TLS_SERVER_NAME: docker-proxy
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=runtime-agent
+        - PRIVATE_KEY_PATH=certs/issuers/runtime-agent/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/runtime-agent/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/runtime-agent/auth.ed:/certs/issuers/runtime-agent/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+      - ./docker-proxy-certs/runtime-agent:/docker-proxy-certs:ro
+      - firewall-state:/firewall:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ] || [ ! -f /docker-proxy-certs/ca.crt ]; do
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      export DOCKER_PROXY_TOKEN=$(cat /docker-proxy-certs/token 2>/dev/null || echo "")
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      docker-proxy:
+        condition: service_started
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  init-certs:
+    image: alpine:3.24.2
+    container_name: init-certs
+    volumes:
+      - ./certs:/certs:rw
+      - ./docker-proxy-certs:/docker-proxy-certs:rw
+      - ./scripts/compose/init-docker-proxy-certs.sh:/usr/local/bin/init-docker-proxy-certs:ro
+    entrypoint: |
+      sh -c '
+        AUTH_ISSUERS="server users-service workflows-service jobs-service notifications-service analytics-service scheduling-worker workflow-worker execution-worker runtime-agent joblogs-processor analytics-processor outbox-relay"
+        echo "🔐 Generating per-issuer Ed25519 keys..."
+        apk add --no-cache openssl >/dev/null 2>&1 || (apk update && apk add --no-cache openssl)
+        mkdir -p /certs/issuers
+        for iss in $$AUTH_ISSUERS; do
+          mkdir -p /certs/issuers/$$iss
+          if [ ! -f /certs/issuers/$$iss/auth.ed ] || [ ! -f /certs/issuers/$$iss/auth.ed.pub ]; then
+            echo "🔑 Generating key for $$iss..."
+            openssl genpkey -algorithm ED25519 -outform pem -out /certs/issuers/$$iss/auth.ed
+            openssl pkey -in /certs/issuers/$$iss/auth.ed -pubout -out /certs/issuers/$$iss/auth.ed.pub
+          fi
+          chmod 440 /certs/issuers/$$iss/auth.ed
+          chown 100:101 /certs/issuers/$$iss/auth.ed 2>/dev/null || chgrp 101 /certs/issuers/$$iss/auth.ed 2>/dev/null || true
+          chmod 444 /certs/issuers/$$iss/auth.ed.pub
+        done
+        TRUSTED=/certs/issuers/trusted.json
+        if [ ! -f "$$TRUSTED" ]; then
+          echo "🔐 Generating trusted bundle..."
+          printf "{\n" > "$$TRUSTED.tmp"
+          first=1
+          for iss in $$AUTH_ISSUERS; do
+            kid="$$iss:$$(date +%Y%m%d)-$$(openssl rand -hex 4)"
+            if [ $$first -eq 0 ]; then printf ",\n" >> "$$TRUSTED.tmp"; fi
+            first=0
+            printf "  \"%s\": {\"iss\": \"%s\", \"pub\": \"%s/auth.ed.pub\"}" "$$kid" "$$iss" "$$iss" >> "$$TRUSTED.tmp"
+          done
+          printf "\n}\n" >> "$$TRUSTED.tmp"
+          mv "$$TRUSTED.tmp" "$$TRUSTED"
+          chmod 444 "$$TRUSTED"
+          echo "✅ Trusted bundle generated"
+        else
+          echo "✅ Trusted bundle already exists"
+        fi
+        echo "✅ Per-issuer keys ready"
+
+        echo "🔐 Initializing TLS certificates for services..."
+
+        apk update && apk add --no-cache openssl openjdk11-jre-headless
+        export JAVA_HOME=/usr/lib/jvm/java-11-openjdk
+
+        mkdir -p /certs/ca
+        if [ ! -f /certs/ca/ca.key ]; then
+          echo "🛡️ Generating CA certificate..."
+          openssl genrsa -out /certs/ca/ca.key 4096
+          openssl req -x509 -new -nodes -key /certs/ca/ca.key -sha256 \
+            -days 365 -out /certs/ca/ca.crt \
+            -subj "/CN=chronoverse-ca"
+          echo "✅ CA certificate created"
+        fi
+
+        SERVICES="postgres redis clickhouse kafka meilisearch users-service workflows-service jobs-service notifications-service analytics-service"
+        for svc in $$SERVICES; do
+          mkdir -p /certs/$$svc
+
+          if [ ! -f /certs/$$svc/$$svc.key ]; then
+            CERT_PATH="/certs/$$svc"
+            echo "🔧 Generating certificate for $$svc..."
+            openssl genrsa -out "$$CERT_PATH/$$svc.key" 4096
+            openssl req -new -key "$$CERT_PATH/$$svc.key" \
+              -out "$$CERT_PATH/$$svc.csr" \
+              -subj "/CN=chronoverse-$$svc"
+
+            echo "subjectAltName=IP:0.0.0.0,IP:127.0.0.1,DNS:$$svc" > "$$CERT_PATH/$$svc-ext.cnf"
+
+            openssl x509 -req -in "$$CERT_PATH/$$svc.csr" \
+              -CA /certs/ca/ca.crt -CAkey /certs/ca/ca.key \
+              -CAcreateserial -out "$$CERT_PATH/$$svc.crt" -days 365 \
+              -extfile "$$CERT_PATH/$$svc-ext.cnf"
+
+            rm "$$CERT_PATH/$$svc.csr" "$$CERT_PATH/$$svc-ext.cnf"
+
+            echo "✅ Certificate created for $$svc"
+          fi
+        done
+
+        # Convert Kafka PEM to PKCS12
+        echo "🔄 Converting Kafka PEM to PKCS12..."
+        openssl pkcs12 -export \
+          -in /certs/kafka/kafka.crt \
+          -inkey /certs/kafka/kafka.key \
+          -certfile /certs/ca/ca.crt \
+          -out /certs/kafka/kafka.p12 \
+          -name kafka \
+          -password pass:chronoverse
+
+        # Import PKCS12 to JKS keystore
+        echo "🔄 Importing PKCS12 to JKS keystore..."
+        keytool -importkeystore \
+          -deststorepass chronoverse \
+          -destkeypass chronoverse \
+          -destkeystore /certs/kafka/kafka.keystore.jks \
+          -srckeystore /certs/kafka/kafka.p12 \
+          -srcstoretype PKCS12 \
+          -srcstorepass chronoverse \
+          -alias kafka
+
+        # Create Kafka truststore
+        echo "🔄 Creating Kafka truststore..."
+        keytool -import -trustcacerts -alias CARoot \
+          -file /certs/ca/ca.crt \
+          -keystore /certs/kafka/kafka.truststore.jks \
+          -storepass chronoverse -noprompt
+
+        # PKCS12 bundle holds the private key in transportable form; the JKS
+        # keystore above is the only runtime consumer, so remove it.
+        rm -f /certs/kafka/kafka.p12
+
+        # Client certificate for mTLS
+        echo "🔐 Generating client certificate for mTLS..."
+        mkdir -p /certs/clients
+        if [ ! -f /certs/clients/client.key ]; then
+          openssl genrsa -out /certs/clients/client.key 4096
+          openssl req -new -key /certs/clients/client.key \
+            -out /certs/clients/client.csr \
+            -subj "/CN=chronoverse-client"
+
+          echo "subjectAltName=DNS:client" > /certs/clients/client-ext.cnf
+
+          openssl x509 -req -in /certs/clients/client.csr \
+            -CA /certs/ca/ca.crt -CAkey /certs/ca/ca.key \
+            -CAcreateserial -out /certs/clients/client.crt -days 365 \
+            -extfile /certs/clients/client-ext.cnf
+
+          rm /certs/clients/client.csr /certs/clients/client-ext.cnf
+          rm /certs/ca/ca.srl
+          echo "✅ Client certificate created"
+        fi
+
+        DOCKER_PROXY_ROTATE_CERTS="$${DOCKER_PROXY_ROTATE_CERTS:-false}" \
+          /usr/local/bin/init-docker-proxy-certs /docker-proxy-certs
+
+        echo "🔐 Setting permissions for all certificates..."
+
+        chmod 444 /certs/ca/ca.crt
+        # CA private key signs certificates but is never needed at runtime
+        # (services mount only ca.crt now); root-only.
+        chmod 600 /certs/ca/ca.key
+
+        chmod 444 /certs/kafka/kafka.crt
+        # Kafka broker and topic bootstrap run as appuser (1000:1000).
+        chown 1000:1000 /certs/kafka/kafka.key /certs/kafka/kafka.keystore.jks /certs/kafka/kafka.truststore.jks
+        chmod 440 /certs/kafka/kafka.key /certs/kafka/kafka.keystore.jks /certs/kafka/kafka.truststore.jks
+
+        echo "🔐 Creating Kafka keystore credentials files..."
+        rm -f /certs/kafka/keystore_creds.txt /certs/kafka/truststore_creds.txt /certs/kafka/key_creds.txt
+        echo "chronoverse" > /certs/kafka/keystore_creds.txt
+        echo "chronoverse" > /certs/kafka/truststore_creds.txt
+        echo "chronoverse" > /certs/kafka/key_creds.txt
+        chown 1000:1000 /certs/kafka/*_creds.txt
+        chmod 440 /certs/kafka/*_creds.txt
+
+        for svc in $$SERVICES; do
+          chmod 444 /certs/$$svc/$$svc.crt
+          case "$$svc" in
+            clickhouse)
+              # ClickHouse key perms are set explicitly below (chown 101:101, chmod 640).
+              ;;
+            postgres)
+              # PostgreSQL server drops to postgres (70:70); entrypoint stays root.
+              chown 70:70 /certs/$$svc/$$svc.key
+              chmod 600 /certs/$$svc/$$svc.key
+              ;;
+            redis)
+              # Redis image ships a redis user (999:1000); keep group-readable.
+              chown 999:1000 /certs/$$svc/$$svc.key
+              chmod 440 /certs/$$svc/$$svc.key
+              ;;
+            kafka)
+              # Broker and topic bootstrap run as appuser (1000:1000).
+              chown 1000:1000 /certs/$$svc/$$svc.key
+              chmod 440 /certs/$$svc/$$svc.key
+              ;;
+            meilisearch)
+              # Meilisearch runs as root; root-only.
+              chmod 600 /certs/$$svc/$$svc.key
+              ;;
+            *)
+              # Chronoverse application services run as app (100:101).
+              chown 100:101 /certs/$$svc/$$svc.key
+              chmod 440 /certs/$$svc/$$svc.key
+              ;;
+          esac
+        done
+
+        # Root ownership permits group-read access for libpq/pq and GID 101 apps.
+        chown 0:101 /certs/clients/client.key
+        chmod 440 /certs/clients/client.key
+
+        chmod 444 /certs/clients/client.crt
+
+        # ClickHouse server files: make readable by clickhouse user (UID/GID 101).
+        chown 101:101 /certs/clickhouse/clickhouse.key /certs/clickhouse/clickhouse.crt
+        chmod 640 /certs/clickhouse/clickhouse.key
+        chmod 444 /certs/clickhouse/clickhouse.crt
+
+        # Create ClickHouse-specific copies of client certs for mTLS inside the ClickHouse container.
+        mkdir -p /certs/clickhouse/clients
+        cp -f /certs/clients/client.key /certs/clickhouse/clients/client.key
+        cp -f /certs/clients/client.crt /certs/clickhouse/clients/client.crt
+        chown 101:101 /certs/clickhouse/clients/client.key /certs/clickhouse/clients/client.crt
+        chmod 640 /certs/clickhouse/clients/client.key
+        chmod 444 /certs/clickhouse/clients/client.crt
+
+        echo "✅ Permissions set successfully"
+
+        mkdir -p /certs/postgres/config
+        POSTGRES_CONF=/certs/postgres/config/postgresql.conf
+        POSTGRES_HBA_CONF=/certs/postgres/config/pg_hba.conf
+
+        if [ ! -f "$$POSTGRES_CONF" ]; then
+          echo "📝 Creating postgresql.conf..."
+
+          echo "listen_addresses='\''*'\''" > "$$POSTGRES_CONF"
+          echo "ssl=on" >> "$$POSTGRES_CONF"
+          echo "ssl_cert_file='\''/certs/postgres/postgres.crt'\''" >> "$$POSTGRES_CONF"
+          echo "ssl_key_file='\''/certs/postgres/postgres.key'\''" >> "$$POSTGRES_CONF"
+          echo "ssl_ca_file='\''/certs/ca/ca.crt'\''" >> "$$POSTGRES_CONF"
+          echo "ssl_max_protocol_version='\''TLSv1.3'\''" >> "$$POSTGRES_CONF"
+          echo "password_encryption='\''scram-sha-256'\''" >> "$$POSTGRES_CONF"
+        fi
+
+        if [ ! -f "$$POSTGRES_HBA_CONF" ]; then
+          echo "📝 Creating pg_hba.conf..."
+
+          echo "# TYPE  DATABASE        USER            ADDRESS                 METHOD" > "$$POSTGRES_HBA_CONF"
+          echo "hostssl all             all             0.0.0.0/0               scram-sha-256 clientcert=verify-full" >> "$$POSTGRES_HBA_CONF"
+        fi
+
+        mkdir -p /certs/clickhouse/config
+        CLICKHOUSE_TLS_CONF=/certs/clickhouse/config/tls.xml
+        CLICKHOUSE_USERS_CONF=/certs/clickhouse/config/users.xml
+        CLICKHOUSE_CLIENT_CONF=/certs/clickhouse/clients/config.xml
+
+        cat > "$$CLICKHOUSE_TLS_CONF" << 'EOF'
+      <?xml version="1.0"?>
+      <clickhouse>
+        <tcp_port>0</tcp_port>
+        <tcp_port_secure>9440</tcp_port_secure>
+        <openSSL>
+          <server>
+            <certificateFile>/etc/clickhouse-server/certs/clickhouse.crt</certificateFile>
+            <privateKeyFile>/etc/clickhouse-server/certs/clickhouse.key</privateKeyFile>
+            <caConfig>/etc/clickhouse-server/ca/ca.crt</caConfig>
+            <verificationMode>strict</verificationMode>
+            <minVersion>TLSv1_2</minVersion>
+            <maxVersion>TLSv1_3</maxVersion>
+          </server>
+          <client>
+            <loadDefaultCAFile>false</loadDefaultCAFile>
+            <certificateFile>/etc/clickhouse-server/certs/clients/client.crt</certificateFile>
+            <privateKeyFile>/etc/clickhouse-server/certs/clients/client.key</privateKeyFile>
+            <caConfig>/etc/clickhouse-server/ca/ca.crt</caConfig>
+            <verificationMode>strict</verificationMode>
+            <minVersion>TLSv1_2</minVersion>
+          </client>
+        </openSSL>
+      </clickhouse>
+      EOF
+
+        cat > "$$CLICKHOUSE_USERS_CONF" << 'EOF'
+      <?xml version="1.0"?>
+      <clickhouse>
+        <users>
+          <chronoverse-client>
+            <password>chronoverse</password>
+            <networks>
+              <ip>::/0</ip>
+              <ip>0.0.0.0/0</ip>
+            </networks>
+            <profile>default</profile>
+            <quota>default</quota>
+          </chronoverse-client>
+        </users>
+      </clickhouse>
+      EOF
+
+        cat > "$$CLICKHOUSE_CLIENT_CONF" << 'EOF'
+      <?xml version="1.0"?>
+      <config>
+        <secure>true</secure>
+        <openSSL>
+          <client>
+            <certificateFile>/etc/clickhouse-server/certs/clients/client.crt</certificateFile>
+            <privateKeyFile>/etc/clickhouse-server/certs/clients/client.key</privateKeyFile>
+            <caConfig>/etc/clickhouse-server/ca/ca.crt</caConfig>
+            <verificationMode>strict</verificationMode>
+            <minVersion>TLSv1_2</minVersion>
+          </client>
+        </openSSL>
+      </config>
+      EOF
+
+        echo "🎉 TLS certificates initialized successfully!"
+      '
+    restart: "no"
+    networks:
+      - chronoverse
+
+  init-database-migration:
+    image: database-migration
+    container_name: init-database-migration
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      CLICKHOUSE_HOSTS: clickhouse:9440
+      CLICKHOUSE_USERNAME: chronoverse-client
+      CLICKHOUSE_PASSWORD: chronoverse
+      CLICKHOUSE_TLS_ENABLED: true
+      CLICKHOUSE_TLS_CA_FILE: certs/ca/ca.crt
+      CLICKHOUSE_TLS_CERT_FILE: certs/clients/client.crt
+      CLICKHOUSE_TLS_KEY_FILE: certs/clients/client.key
+      MEILISEARCH_URI: https://meilisearch:7700
+      MEILISEARCH_MASTER_KEY: 35b09c3c7b1001ed1fbed7db29a155d0201ab22d527b41bfba9003da7bb3b404
+      MEILISEARCH_TLS_ENABLED: true
+      MEILISEARCH_TLS_CA_FILE: certs/ca/ca.crt
+      MEILISEARCH_TLS_CERT_FILE: certs/clients/client.crt
+      MEILISEARCH_TLS_KEY_FILE: certs/clients/client.key
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=database-migration
+        - PRIVATE_KEY_PATH=certs/issuers/server/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/server/auth.ed.pub
+    restart: "no"
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/server/auth.ed:/certs/issuers/server/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  users-service:
+    image: users-service
+    container_name: users-service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      GRPC_PORT: 50051
+      GRPC_TLS_ENABLED: true
+      GRPC_TLS_CA_FILE: certs/ca/ca.crt
+      GRPC_TLS_CERT_FILE: certs/users-service/users-service.crt
+      GRPC_TLS_KEY_FILE: certs/users-service/users-service.key
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=users-service
+        - PRIVATE_KEY_PATH=certs/issuers/users-service/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/users-service/auth.ed.pub
+    ports:
+      - "127.0.0.1:50051:50051"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/users-service:/certs/users-service:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/users-service/auth.ed:/certs/issuers/users-service/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    healthcheck:
+      test: |
+        if [ "$$GRPC_TLS_ENABLED" = "true" ]; then
+          /bin/grpc-health-probe -addr=localhost:50051 -connect-timeout 250ms -rpc-timeout 250ms -tls -tls-ca-cert certs/ca/ca.crt -tls-client-cert certs/users-service/users-service.crt -tls-client-key certs/users-service/users-service.key -tls-server-name=users-service
+        else
+          /bin/grpc-health-probe -addr=localhost:50051 -connect-timeout 250ms -rpc-timeout 250ms -service=users-service
+        fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  workflows-service:
+    image: workflows-service
+    container_name: workflows-service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      GRPC_PORT: 50052
+      GRPC_TLS_ENABLED: true
+      GRPC_TLS_CA_FILE: certs/ca/ca.crt
+      GRPC_TLS_CERT_FILE: certs/workflows-service/workflows-service.crt
+      GRPC_TLS_KEY_FILE: certs/workflows-service/workflows-service.key
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=workflows-service
+        - PRIVATE_KEY_PATH=certs/issuers/workflows-service/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/workflows-service/auth.ed.pub
+    ports:
+      - "127.0.0.1:50052:50052"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/workflows-service:/certs/workflows-service:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/workflows-service/auth.ed:/certs/issuers/workflows-service/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    healthcheck:
+      test: |
+        if [ "$$GRPC_TLS_ENABLED" = "true" ]; then
+          /bin/grpc-health-probe -addr=localhost:50052 -connect-timeout 250ms -rpc-timeout 250ms -tls -tls-ca-cert certs/ca/ca.crt -tls-client-cert certs/workflows-service/workflows-service.crt -tls-client-key certs/workflows-service/workflows-service.key -tls-server-name=workflows-service
+        else
+          /bin/grpc-health-probe -addr=localhost:50052 -connect-timeout 250ms -rpc-timeout 250ms -service=workflows-service
+        fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  jobs-service:
+    image: jobs-service
+    container_name: jobs-service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      REDIS_HOST: redis
+      REDIS_TLS_ENABLED: true
+      REDIS_TLS_CA_FILE: certs/ca/ca.crt
+      REDIS_TLS_CERT_FILE: certs/clients/client.crt
+      REDIS_TLS_KEY_FILE: certs/clients/client.key
+      CLICKHOUSE_HOSTS: clickhouse:9440
+      CLICKHOUSE_USERNAME: chronoverse-client
+      CLICKHOUSE_PASSWORD: chronoverse
+      CLICKHOUSE_TLS_ENABLED: true
+      CLICKHOUSE_TLS_CA_FILE: certs/ca/ca.crt
+      CLICKHOUSE_TLS_CERT_FILE: certs/clients/client.crt
+      CLICKHOUSE_TLS_KEY_FILE: certs/clients/client.key
+      MEILISEARCH_URI: https://meilisearch:7700
+      MEILISEARCH_MASTER_KEY: 35b09c3c7b1001ed1fbed7db29a155d0201ab22d527b41bfba9003da7bb3b404
+      MEILISEARCH_TLS_ENABLED: true
+      MEILISEARCH_TLS_CA_FILE: certs/ca/ca.crt
+      MEILISEARCH_TLS_CERT_FILE: certs/clients/client.crt
+      MEILISEARCH_TLS_KEY_FILE: certs/clients/client.key
+      GRPC_PORT: 50053
+      GRPC_TLS_ENABLED: true
+      GRPC_TLS_CA_FILE: certs/ca/ca.crt
+      GRPC_TLS_CERT_FILE: certs/jobs-service/jobs-service.crt
+      GRPC_TLS_KEY_FILE: certs/jobs-service/jobs-service.key
+      CLIENT_TLS_CERT_FILE: certs/clients/client.crt
+      CLIENT_TLS_KEY_FILE: certs/clients/client.key
+      WORKFLOWS_SERVICE_HOST: workflows-service
+      WORKFLOWS_SERVICE_PORT: 50052
+      WORKFLOWS_SERVICE_TLS_ENABLED: true
+      WORKFLOWS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      COMMAND_IDEMPOTENCY_EVENT_RETENTION: 336h
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=jobs-service
+        - PRIVATE_KEY_PATH=certs/issuers/jobs-service/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/jobs-service/auth.ed.pub
+    ports:
+      - "127.0.0.1:50053:50053"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/jobs-service:/certs/jobs-service:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/jobs-service/auth.ed:/certs/issuers/jobs-service/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    healthcheck:
+      test: |
+        if [ "$$GRPC_TLS_ENABLED" = "true" ]; then
+          /bin/grpc-health-probe -addr=localhost:50053 -connect-timeout 250ms -rpc-timeout 250ms -tls -tls-ca-cert certs/ca/ca.crt -tls-client-cert certs/jobs-service/jobs-service.crt -tls-client-key certs/jobs-service/jobs-service.key -tls-server-name=jobs-service
+        else
+          /bin/grpc-health-probe -addr=localhost:50053 -connect-timeout 250ms -rpc-timeout 250ms -service=jobs-service
+        fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+      workflows-service:
+        condition: service_healthy
+    networks:
+      - chronoverse
+
+  notifications-service:
+    image: notifications-service
+    container_name: notifications-service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      GRPC_PORT: 50054
+      GRPC_TLS_ENABLED: true
+      GRPC_TLS_CA_FILE: certs/ca/ca.crt
+      GRPC_TLS_CERT_FILE: certs/notifications-service/notifications-service.crt
+      GRPC_TLS_KEY_FILE: certs/notifications-service/notifications-service.key
+      CLIENT_TLS_CERT_FILE: certs/clients/client.crt
+      CLIENT_TLS_KEY_FILE: certs/clients/client.key
+      USERS_SERVICE_HOST: users-service
+      USERS_SERVICE_PORT: 50051
+      USERS_SERVICE_TLS_ENABLED: true
+      USERS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      COMMAND_IDEMPOTENCY_EVENT_RETENTION: 336h
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=notifications-service
+        - PRIVATE_KEY_PATH=certs/issuers/notifications-service/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/notifications-service/auth.ed.pub
+    ports:
+      - "127.0.0.1:50054:50054"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/notifications-service:/certs/notifications-service:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/notifications-service/auth.ed:/certs/issuers/notifications-service/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    healthcheck:
+      test: |
+        if [ "$$GRPC_TLS_ENABLED" = "true" ]; then
+          /bin/grpc-health-probe -addr=localhost:50054 -connect-timeout 250ms -rpc-timeout 250ms -tls -tls-ca-cert certs/ca/ca.crt -tls-client-cert certs/notifications-service/notifications-service.crt -tls-client-key certs/notifications-service/notifications-service.key -tls-server-name=notifications-service
+        else
+          /bin/grpc-health-probe -addr=localhost:50054 -connect-timeout 250ms -rpc-timeout 250ms -service=notifications-service
+        fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+      users-service:
+        condition: service_healthy
+    networks:
+      - chronoverse
+
+  analytics-service:
+    image: analytics-service
+    container_name: analytics-service
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      GRPC_PORT: 50055
+      GRPC_TLS_ENABLED: true
+      GRPC_TLS_CA_FILE: certs/ca/ca.crt
+      GRPC_TLS_CERT_FILE: certs/analytics-service/analytics-service.crt
+      GRPC_TLS_KEY_FILE: certs/analytics-service/analytics-service.key
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=analytics-service
+        - PRIVATE_KEY_PATH=certs/issuers/analytics-service/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/analytics-service/auth.ed.pub
+    ports:
+      - "127.0.0.1:50055:50055"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/analytics-service:/certs/analytics-service:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/analytics-service/auth.ed:/certs/issuers/analytics-service/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    healthcheck:
+      test: |
+        if [ "$$GRPC_TLS_ENABLED" = "true" ]; then
+          /bin/grpc-health-probe -addr=localhost:50055 -connect-timeout 250ms -rpc-timeout 250ms -tls -tls-ca-cert certs/ca/ca.crt -tls-client-cert certs/analytics-service/analytics-service.crt -tls-client-key certs/analytics-service/analytics-service.key -tls-server-name=analytics-service
+        else
+          /bin/grpc-health-probe -addr=localhost:50055 -connect-timeout 250ms -rpc-timeout 250ms -service=analytics-service
+        fi
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  scheduling-worker:
+    image: scheduling-worker
+    container_name: scheduling-worker
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      SCHEDULING_WORKER_BATCH_SIZE: ${SCHEDULING_WORKER_BATCH_SIZE:-1000}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=scheduling-worker
+        - PRIVATE_KEY_PATH=certs/issuers/scheduling-worker/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/scheduling-worker/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/scheduling-worker/auth.ed:/certs/issuers/scheduling-worker/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  workflow-worker:
+    image: workflow-worker
+    container_name: workflow-worker
+    environment:
+      REDIS_HOST: redis
+      REDIS_TLS_ENABLED: true
+      REDIS_TLS_CA_FILE: certs/ca/ca.crt
+      REDIS_TLS_CERT_FILE: certs/clients/client.crt
+      REDIS_TLS_KEY_FILE: certs/clients/client.key
+      CLICKHOUSE_HOSTS: clickhouse:9440
+      CLICKHOUSE_USERNAME: chronoverse-client
+      CLICKHOUSE_PASSWORD: chronoverse
+      CLICKHOUSE_TLS_ENABLED: true
+      CLICKHOUSE_TLS_CA_FILE: certs/ca/ca.crt
+      CLICKHOUSE_TLS_CERT_FILE: certs/clients/client.crt
+      CLICKHOUSE_TLS_KEY_FILE: certs/clients/client.key
+      MEILISEARCH_URI: https://meilisearch:7700
+      MEILISEARCH_MASTER_KEY: 35b09c3c7b1001ed1fbed7db29a155d0201ab22d527b41bfba9003da7bb3b404
+      MEILISEARCH_TLS_ENABLED: true
+      MEILISEARCH_TLS_CA_FILE: certs/ca/ca.crt
+      MEILISEARCH_TLS_CERT_FILE: certs/clients/client.crt
+      MEILISEARCH_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_BROKERS: kafka:9094
+      KAFKA_TLS_ENABLED: true
+      KAFKA_TLS_CA_FILE: certs/ca/ca.crt
+      KAFKA_TLS_CERT_FILE: certs/clients/client.crt
+      KAFKA_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_CONSUMER_GROUP: workflow-worker
+      CLIENT_TLS_CERT_FILE: certs/clients/client.crt
+      CLIENT_TLS_KEY_FILE: certs/clients/client.key
+      WORKFLOWS_SERVICE_HOST: workflows-service
+      WORKFLOWS_SERVICE_PORT: 50052
+      WORKFLOWS_SERVICE_TLS_ENABLED: true
+      WORKFLOWS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      JOBS_SERVICE_HOST: jobs-service
+      JOBS_SERVICE_PORT: 50053
+      JOBS_SERVICE_TLS_ENABLED: true
+      JOBS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      NOTIFICATIONS_SERVICE_HOST: notifications-service
+      NOTIFICATIONS_SERVICE_PORT: 50054
+      NOTIFICATIONS_SERVICE_TLS_ENABLED: true
+      NOTIFICATIONS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      DOCKER_HOST: tcp://docker-proxy:2376
+      DOCKER_PROXY_TLS_CA_FILE: /docker-proxy-certs/ca.crt
+      DOCKER_PROXY_TLS_CERT_FILE: /docker-proxy-certs/client.crt
+      DOCKER_PROXY_TLS_KEY_FILE: /docker-proxy-certs/client.key
+      DOCKER_PROXY_TLS_SERVER_NAME: docker-proxy
+      WORKFLOW_WORKER_IMAGE_PULL_LOCK_TTL: 10m
+      WORKFLOW_WORKER_IMAGE_PULL_LOCK_WAIT_TIMEOUT: 10m
+      WORKFLOW_WORKER_IMAGE_PULL_LOCK_RETRY_INTERVAL: 500ms
+      WORKFLOW_WORKER_IMAGE_PREFETCH_ENABLED: true
+      WORKFLOW_WORKER_IMAGE_PREFETCH_MAX_FANOUT: 8
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=workflow-worker
+        - PRIVATE_KEY_PATH=certs/issuers/workflow-worker/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/workflow-worker/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/workflow-worker/auth.ed:/certs/issuers/workflow-worker/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+      - ./docker-proxy-certs/workflow-worker:/docker-proxy-certs:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ] || [ ! -f /docker-proxy-certs/ca.crt ]; do
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      export DOCKER_PROXY_TOKEN=$(cat /docker-proxy-certs/token 2>/dev/null || echo "")
+      exec /bin/service
+      '
+    depends_on:
+      docker-proxy:
+        condition: service_started
+      runtime-agent:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      init-kafka-topics:
+        condition: service_completed_successfully
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+      workflows-service:
+        condition: service_healthy
+      jobs-service:
+        condition: service_healthy
+      notifications-service:
+        condition: service_healthy
+    networks:
+      - chronoverse
+
+  execution-worker:
+    image: execution-worker
+    container_name: execution-worker
+    environment:
+      REDIS_HOST: redis
+      REDIS_TLS_ENABLED: true
+      REDIS_TLS_CA_FILE: certs/ca/ca.crt
+      REDIS_TLS_CERT_FILE: certs/clients/client.crt
+      REDIS_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_BROKERS: kafka:9094
+      KAFKA_TLS_ENABLED: true
+      KAFKA_TLS_CA_FILE: certs/ca/ca.crt
+      KAFKA_TLS_CERT_FILE: certs/clients/client.crt
+      KAFKA_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_CONSUMER_GROUP: execution-worker
+      CLIENT_TLS_CERT_FILE: certs/clients/client.crt
+      CLIENT_TLS_KEY_FILE: certs/clients/client.key
+      WORKFLOWS_SERVICE_HOST: workflows-service
+      WORKFLOWS_SERVICE_PORT: 50052
+      WORKFLOWS_SERVICE_TLS_ENABLED: true
+      WORKFLOWS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      JOBS_SERVICE_HOST: jobs-service
+      JOBS_SERVICE_PORT: 50053
+      JOBS_SERVICE_TLS_ENABLED: true
+      JOBS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      NOTIFICATIONS_SERVICE_HOST: notifications-service
+      NOTIFICATIONS_SERVICE_PORT: 50054
+      NOTIFICATIONS_SERVICE_TLS_ENABLED: true
+      NOTIFICATIONS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      EXECUTION_WORKER_CONCURRENCY: ${EXECUTION_WORKER_CONCURRENCY:-0}
+      EXECUTION_WORKER_AWAITING_RECONCILIATION_LIMIT: ${EXECUTION_WORKER_AWAITING_RECONCILIATION_LIMIT:-0}
+      EXECUTION_WORKER_WORKLOAD_CONTAINER_MEMORY: ${EXECUTION_WORKER_WORKLOAD_CONTAINER_MEMORY:-512m}
+      EXECUTION_WORKER_WORKLOAD_CONTAINER_CPUS: ${EXECUTION_WORKER_WORKLOAD_CONTAINER_CPUS:-1}
+      EXECUTION_WORKER_WORKLOAD_CONTAINER_PIDS_LIMIT: ${EXECUTION_WORKER_WORKLOAD_CONTAINER_PIDS_LIMIT:-256}
+      EXECUTION_WORKER_LEASE_DURATION: 30s
+      EXECUTION_WORKER_LEASE_RENEW_INTERVAL: 10s
+      EXECUTION_WORKER_SYSTEM_RETRY_LIMIT: 3
+      EXECUTION_WORKER_SYSTEM_RETRY_BACKOFF: 30s
+      EXECUTION_WORKER_RECOVERY_INTERVAL: 15s
+      EXECUTION_WORKER_RECOVERY_BATCH_SIZE: 100
+      EXECUTION_WORKER_JOB_LOG_BATCH_SIZE: 100
+      EXECUTION_WORKER_JOB_LOG_BATCH_INTERVAL: 250ms
+      EXECUTION_WORKER_JOB_LOG_PUBLISH_TIMEOUT: 5s
+      EXECUTION_WORKER_JOB_LOG_PUBLISH_RETRIES: 3
+      EXECUTION_WORKER_JOB_LOG_PUBLISH_BACKOFF: 250ms
+      EXECUTION_WORKER_JOB_LOG_LIVE_TIMEOUT: 100ms
+      EXECUTION_WORKER_WORKLOAD_NETWORK: ${EXECUTION_WORKER_WORKLOAD_NETWORK:-chronoverse-workloads}
+      EXECUTION_WORKER_JOB_LOG_LIVE_BUFFER_SIZE: 4096
+      EXECUTION_WORKER_IMAGE_PULL_LOCK_TTL: 10m
+      EXECUTION_WORKER_IMAGE_PULL_LOCK_WAIT_TIMEOUT: 10m
+      EXECUTION_WORKER_IMAGE_PULL_LOCK_RETRY_INTERVAL: 500ms
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      DOCKER_HOST: tcp://docker-proxy:2376
+      DOCKER_PROXY_TLS_CA_FILE: /docker-proxy-certs/ca.crt
+      DOCKER_PROXY_TLS_CERT_FILE: /docker-proxy-certs/client.crt
+      DOCKER_PROXY_TLS_KEY_FILE: /docker-proxy-certs/client.key
+      DOCKER_PROXY_TLS_SERVER_NAME: docker-proxy
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=execution-worker
+        - PRIVATE_KEY_PATH=certs/issuers/execution-worker/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/execution-worker/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/execution-worker/auth.ed:/certs/issuers/execution-worker/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+      - ./docker-proxy-certs/execution-worker:/docker-proxy-certs:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ] || [ ! -f /docker-proxy-certs/ca.crt ]; do
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      export DOCKER_PROXY_TOKEN=$(cat /docker-proxy-certs/token 2>/dev/null || echo "")
+      exec /bin/service
+      '
+    depends_on:
+      docker-proxy:
+        condition: service_started
+      # No workloads until the firewall is healthy.
+      workload-firewall:
+        condition: service_healthy
+      runtime-agent:
+        condition: service_started
+      redis:
+        condition: service_healthy
+      init-kafka-topics:
+        condition: service_completed_successfully
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+      workflows-service:
+        condition: service_healthy
+      jobs-service:
+        condition: service_healthy
+      notifications-service:
+        condition: service_healthy
+    networks:
+      - chronoverse
+
+  joblogs-processor:
+    image: joblogs-processor
+    container_name: joblogs-processor
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      REDIS_HOST: redis
+      REDIS_TLS_ENABLED: true
+      REDIS_TLS_CA_FILE: certs/ca/ca.crt
+      REDIS_TLS_CERT_FILE: certs/clients/client.crt
+      REDIS_TLS_KEY_FILE: certs/clients/client.key
+      CLICKHOUSE_HOSTS: clickhouse:9440
+      CLICKHOUSE_USERNAME: chronoverse-client
+      CLICKHOUSE_PASSWORD: chronoverse
+      CLICKHOUSE_TLS_ENABLED: true
+      CLICKHOUSE_TLS_CA_FILE: certs/ca/ca.crt
+      CLICKHOUSE_TLS_CERT_FILE: certs/clients/client.crt
+      CLICKHOUSE_TLS_KEY_FILE: certs/clients/client.key
+      MEILISEARCH_URI: https://meilisearch:7700
+      MEILISEARCH_MASTER_KEY: 35b09c3c7b1001ed1fbed7db29a155d0201ab22d527b41bfba9003da7bb3b404
+      MEILISEARCH_TLS_ENABLED: true
+      MEILISEARCH_TLS_CA_FILE: certs/ca/ca.crt
+      MEILISEARCH_TLS_CERT_FILE: certs/clients/client.crt
+      MEILISEARCH_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_BROKERS: kafka:9094
+      KAFKA_TLS_ENABLED: true
+      KAFKA_TLS_CA_FILE: certs/ca/ca.crt
+      KAFKA_TLS_CERT_FILE: certs/clients/client.crt
+      KAFKA_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_CONSUMER_GROUP: joblogs-processor
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=joblogs-processor
+        - PRIVATE_KEY_PATH=certs/issuers/joblogs-processor/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/joblogs-processor/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/joblogs-processor/auth.ed:/certs/issuers/joblogs-processor/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      meilisearch:
+        condition: service_healthy
+      init-kafka-topics:
+        condition: service_completed_successfully
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  analytics-processor:
+    image: analytics-processor
+    container_name: analytics-processor
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      KAFKA_BROKERS: kafka:9094
+      KAFKA_TLS_ENABLED: true
+      KAFKA_TLS_CA_FILE: certs/ca/ca.crt
+      KAFKA_TLS_CERT_FILE: certs/clients/client.crt
+      KAFKA_TLS_KEY_FILE: certs/clients/client.key
+      KAFKA_CONSUMER_GROUP: analytics-processor
+      ANALYTICS_PROCESSOR_CLEANUP_ENABLED: true
+      ANALYTICS_PROCESSOR_CLEANUP_INTERVAL: 15m
+      ANALYTICS_PROCESSOR_CLEANUP_BATCH_SIZE: 1000
+      ANALYTICS_PROCESSED_EVENTS_RETENTION: 336h
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=analytics-processor
+        - PRIVATE_KEY_PATH=certs/issuers/analytics-processor/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/analytics-processor/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/analytics-processor/auth.ed:/certs/issuers/analytics-processor/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-kafka-topics:
+        condition: service_completed_successfully
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  outbox-relay:
+    image: outbox-relay
+    container_name: outbox-relay
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: primary
+      POSTGRES_PASSWORD: chronoverse
+      POSTGRES_DB: chronoverse
+      POSTGRES_TLS_ENABLED: true
+      POSTGRES_TLS_CA_FILE: certs/ca/ca.crt
+      POSTGRES_TLS_CERT_FILE: certs/clients/client.crt
+      POSTGRES_TLS_KEY_FILE: certs/clients/client.key
+      POSTGRES_MIN_CONNS: 2
+      KAFKA_BROKERS: kafka:9094
+      KAFKA_TLS_ENABLED: true
+      KAFKA_TLS_CA_FILE: certs/ca/ca.crt
+      KAFKA_TLS_CERT_FILE: certs/clients/client.crt
+      KAFKA_TLS_KEY_FILE: certs/clients/client.key
+      OUTBOX_RELAY_PROCESSING_LEASE: 30s
+      OUTBOX_RELAY_CLEANUP_ENABLED: true
+      OUTBOX_RELAY_CLEANUP_INTERVAL: 15m
+      OUTBOX_RELAY_CLEANUP_BATCH_SIZE: 1000
+      OUTBOX_RELAY_IDEMPOTENCY_CLEANUP_MAX_BATCHES: 10
+      OUTBOX_RELAY_PUBLISHED_RETENTION: 168h
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=outbox-relay
+        - PRIVATE_KEY_PATH=certs/issuers/outbox-relay/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/outbox-relay/auth.ed.pub
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/outbox-relay/auth.ed:/certs/issuers/outbox-relay/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      export OUTBOX_RELAY_WORKER_ID="$${OUTBOX_RELAY_WORKER_ID:-$$(hostname)}"
+      exec /bin/service
+      '
+    depends_on:
+      postgres:
+        condition: service_healthy
+      init-kafka-topics:
+        condition: service_completed_successfully
+      lgtm:
+        condition: service_started
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+    networks:
+      - chronoverse
+
+  server:
+    image: server
+    container_name: server
+    environment:
+      CRYPTO_SECRET: "${CRYPTO_SECRET:?set CRYPTO_SECRET to a persistent random 32-byte value}"
+      SERVER_CSRF_HMAC_SECRET: "${SERVER_CSRF_HMAC_SECRET:?set SERVER_CSRF_HMAC_SECRET to a different persistent random value}"
+      SERVER_HOST: 0.0.0.0
+      REDIS_HOST: redis
+      REDIS_TLS_ENABLED: true
+      REDIS_TLS_CA_FILE: certs/ca/ca.crt
+      REDIS_TLS_CERT_FILE: certs/clients/client.crt
+      REDIS_TLS_KEY_FILE: certs/clients/client.key
+      CLIENT_TLS_CERT_FILE: certs/clients/client.crt
+      CLIENT_TLS_KEY_FILE: certs/clients/client.key
+      USERS_SERVICE_HOST: users-service
+      USERS_SERVICE_PORT: 50051
+      USERS_SERVICE_TLS_ENABLED: true
+      USERS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      WORKFLOWS_SERVICE_HOST: workflows-service
+      WORKFLOWS_SERVICE_PORT: 50052
+      WORKFLOWS_SERVICE_TLS_ENABLED: true
+      WORKFLOWS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      JOBS_SERVICE_HOST: jobs-service
+      JOBS_SERVICE_PORT: 50053
+      JOBS_SERVICE_TLS_ENABLED: true
+      JOBS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      NOTIFICATIONS_SERVICE_HOST: notifications-service
+      NOTIFICATIONS_SERVICE_PORT: 50054
+      NOTIFICATIONS_SERVICE_TLS_ENABLED: true
+      NOTIFICATIONS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      ANALYTICS_SERVICE_HOST: analytics-service
+      ANALYTICS_SERVICE_PORT: 50055
+      ANALYTICS_SERVICE_TLS_ENABLED: true
+      ANALYTICS_SERVICE_TLS_CA_FILE: certs/ca/ca.crt
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://lgtm:4317
+      OTEL_EXPORTER_OTLP_PROTOCOL: grpc
+      ENV: development
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        - VERSION=v0.0.1
+        - NAME=server
+        - PRIVATE_KEY_PATH=certs/issuers/server/auth.ed
+        - PUBLIC_KEY_PATH=certs/issuers/server/auth.ed.pub
+    ports:
+      - "127.0.0.1:8080:8080"
+    restart: on-failure
+    volumes:
+      - ./certs/ca/ca.crt:/certs/ca/ca.crt:ro
+      - ./certs/clients:/certs/clients:ro
+      - ./certs/issuers/trusted.json:/certs/issuers/trusted.json:ro
+      - ./certs/issuers/server/auth.ed:/certs/issuers/server/auth.ed:ro
+      - ./certs/issuers/server/auth.ed.pub:/certs/issuers/server/auth.ed.pub:ro
+      - ./certs/issuers/users-service/auth.ed.pub:/certs/issuers/users-service/auth.ed.pub:ro
+      - ./certs/issuers/workflows-service/auth.ed.pub:/certs/issuers/workflows-service/auth.ed.pub:ro
+      - ./certs/issuers/jobs-service/auth.ed.pub:/certs/issuers/jobs-service/auth.ed.pub:ro
+      - ./certs/issuers/notifications-service/auth.ed.pub:/certs/issuers/notifications-service/auth.ed.pub:ro
+      - ./certs/issuers/analytics-service/auth.ed.pub:/certs/issuers/analytics-service/auth.ed.pub:ro
+      - ./certs/issuers/scheduling-worker/auth.ed.pub:/certs/issuers/scheduling-worker/auth.ed.pub:ro
+      - ./certs/issuers/workflow-worker/auth.ed.pub:/certs/issuers/workflow-worker/auth.ed.pub:ro
+      - ./certs/issuers/execution-worker/auth.ed.pub:/certs/issuers/execution-worker/auth.ed.pub:ro
+      - ./certs/issuers/runtime-agent/auth.ed.pub:/certs/issuers/runtime-agent/auth.ed.pub:ro
+      - ./certs/issuers/joblogs-processor/auth.ed.pub:/certs/issuers/joblogs-processor/auth.ed.pub:ro
+      - ./certs/issuers/analytics-processor/auth.ed.pub:/certs/issuers/analytics-processor/auth.ed.pub:ro
+      - ./certs/issuers/outbox-relay/auth.ed.pub:/certs/issuers/outbox-relay/auth.ed.pub:ro
+    entrypoint: |
+      sh -c '
+      while [ ! -f /certs/issuers/trusted.json ]; do 
+        echo "Waiting for certificates..."
+        sleep 1
+      done
+      exec /bin/service
+      '
+    depends_on:
+      redis:
+        condition: service_healthy
+      init-certs:
+        condition: service_completed_successfully
+      init-database-migration:
+        condition: service_completed_successfully
+      users-service:
+        condition: service_healthy
+      workflows-service:
+        condition: service_healthy
+      jobs-service:
+        condition: service_healthy
+      notifications-service:
+        condition: service_healthy
+      analytics-service:
+        condition: service_healthy
+    networks:
+      - chronoverse
+
+  dashboard:
+    image: dashboard
+    container_name: dashboard
+    build:
+      context: ./
+      dockerfile: Dockerfile.dashboard
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8080
+    ports:
+      - "127.0.0.1:3001:3000"
+    restart: on-failure
+    depends_on:
+      server:
+        condition: service_started
+      scheduling-worker:
+        condition: service_started
+      workflow-worker:
+        condition: service_started
+      execution-worker:
+        condition: service_started
+      joblogs-processor:
+        condition: service_started
+      analytics-processor:
+        condition: service_started
+      outbox-relay:
+        condition: service_started
+    networks:
+      - chronoverse
+
+volumes:
+  postgres:
+  clickhouse:
+  redis:
+  meilisearch:
+  kafka:
+  kafka-secrets:
+  lgtm:
+  firewall-state:
+
+networks:
+  # Dedicated network for tenant workload containers. No platform
+  # service attaches to it; the runtime pins workloads here and creates it on
+  # demand when missing. ICC is disabled so tenants cannot reach each other.
+  chronoverse-workloads:
+    name: chronoverse-workloads
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+      # Fixed interface for firewall -i matching; must match the runtime.
+      com.docker.network.bridge.name: "chronoverse-br"
+    # Same enforced subnet as prod, matching the workload-firewall service.
+    ipam:
+      config:
+        - subnet: 198.18.247.0/24
+  chronoverse:
+    name: chronoverse
+    driver: bridge

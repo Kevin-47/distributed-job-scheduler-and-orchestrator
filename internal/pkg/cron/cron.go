@@ -27,10 +27,10 @@ type Schedule struct {
 	raw      string
 	every    time.Duration
 	minutes  uint64
-	hours    uint32
-	days     uint32
-	months   uint16
-	weekdays uint8
+	hours    uint64
+	days     uint64
+	months   uint64
+	weekdays uint64
 	domWild  bool
 	dowWild  bool
 }
@@ -76,10 +76,10 @@ func Parse(expr string) (*Schedule, error) {
 	return &Schedule{
 		raw:      trimmed,
 		minutes:  minutes,
-		hours:    uint32(hours),
-		days:     uint32(days),
-		months:   uint16(months),
-		weekdays: uint8(weekdays),
+		hours:    hours,
+		days:     days,
+		months:   months,
+		weekdays: weekdays,
 		domWild:  domWild,
 		dowWild:  dowWild,
 	}, nil
@@ -140,8 +140,8 @@ func (s *Schedule) NextUTC(from time.Time, loc *time.Location) (time.Time, error
 }
 
 func parsePreset(expr string) (*Schedule, error) {
-	if strings.HasPrefix(expr, "@every") {
-		rest := strings.TrimSpace(strings.TrimPrefix(expr, "@every"))
+	if rest, ok := strings.CutPrefix(expr, "@every"); ok {
+		rest = strings.TrimSpace(rest)
 		if rest == "" {
 			return nil, fmt.Errorf("%w: @every requires a duration", ErrInvalidExpression)
 		}
@@ -173,20 +173,11 @@ func parsePreset(expr string) (*Schedule, error) {
 
 func parseField(field string, minVal, maxVal int, wrapSunday bool) (uint64, bool, error) {
 	if field == "*" {
-		var bits uint64
-		for i := minVal; i <= maxVal; i++ {
-			v := i
-			if wrapSunday && v == 7 {
-				v = 0
-			}
-			bits |= 1 << uint(v)
-		}
-		return bits, true, nil
+		return bitRange(minVal, maxVal, 1, wrapSunday), true, nil
 	}
 
 	var bits uint64
-	parts := strings.Split(field, ",")
-	for _, part := range parts {
+	for part := range strings.SplitSeq(field, ",") {
 		if part == "" {
 			return 0, false, errors.New("empty list item")
 		}
@@ -202,69 +193,82 @@ func parseField(field string, minVal, maxVal int, wrapSunday bool) (uint64, bool
 func parsePart(part string, minVal, maxVal int, wrapSunday bool) (uint64, error) {
 	step := 1
 	rangeExpr := part
-	if strings.Contains(part, "/") {
-		segments := strings.Split(part, "/")
-		if len(segments) != 2 || segments[0] == "" || segments[1] == "" {
+	if left, right, ok := strings.Cut(part, "/"); ok {
+		if left == "" || right == "" {
 			return 0, fmt.Errorf("malformed step %q", part)
 		}
-		parsedStep, err := strconv.Atoi(segments[1])
+		parsedStep, err := strconv.Atoi(right)
 		if err != nil || parsedStep <= 0 {
-			return 0, fmt.Errorf("invalid step %q", segments[1])
+			return 0, fmt.Errorf("invalid step %q", right)
 		}
 		step = parsedStep
-		rangeExpr = segments[0]
+		rangeExpr = left
 	}
 
-	var start, end int
-	if rangeExpr == "*" {
-		start, end = minVal, maxVal
-	} else if strings.Contains(rangeExpr, "-") {
-		bounds := strings.Split(rangeExpr, "-")
-		if len(bounds) != 2 || bounds[0] == "" || bounds[1] == "" {
-			return 0, fmt.Errorf("malformed range %q", rangeExpr)
-		}
-		var err error
-		start, err = strconv.Atoi(bounds[0])
-		if err != nil {
-			return 0, fmt.Errorf("invalid range start %q", bounds[0])
-		}
-		end, err = strconv.Atoi(bounds[1])
-		if err != nil {
-			return 0, fmt.Errorf("invalid range end %q", bounds[1])
-		}
-		if start > end {
-			return 0, fmt.Errorf("range start %d exceeds end %d", start, end)
-		}
-	} else {
-		val, err := strconv.Atoi(rangeExpr)
-		if err != nil {
-			return 0, fmt.Errorf("invalid value %q", rangeExpr)
-		}
-		start, end = val, val
+	start, end, err := parseRange(rangeExpr, minVal, maxVal)
+	if err != nil {
+		return 0, err
 	}
-
 	if start < minVal || end > maxVal {
 		return 0, fmt.Errorf("value out of bounds [%d,%d]", minVal, maxVal)
 	}
 
+	return bitRange(start, end, step, wrapSunday), nil
+}
+
+func parseRange(rangeExpr string, minVal, maxVal int) (int, int, error) {
+	if rangeExpr == "*" {
+		return minVal, maxVal, nil
+	}
+
+	if left, right, ok := strings.Cut(rangeExpr, "-"); ok {
+		if left == "" || right == "" {
+			return 0, 0, fmt.Errorf("malformed range %q", rangeExpr)
+		}
+		start, err := strconv.Atoi(left)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid range start %q", left)
+		}
+		end, err := strconv.Atoi(right)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid range end %q", right)
+		}
+		if start > end {
+			return 0, 0, fmt.Errorf("range start %d exceeds end %d", start, end)
+		}
+		return start, end, nil
+	}
+
+	val, err := strconv.Atoi(rangeExpr)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid value %q", rangeExpr)
+	}
+	return val, val, nil
+}
+
+func bitRange(start, end, step int, wrapSunday bool) uint64 {
 	var bits uint64
 	for i := start; i <= end; i += step {
 		v := i
 		if wrapSunday && v == 7 {
 			v = 0
 		}
-		bits |= 1 << uint(v)
+		if v >= 0 && v < 64 {
+			bits |= uint64(1) << v
+		}
 	}
-	return bits, nil
+	return bits
 }
 
 func (s *Schedule) matchesMonth(m time.Month) bool {
-	return s.months&(1<<uint(m)) != 0
+	return m >= time.January && m <= time.December && s.months&(uint64(1)<<m) != 0
 }
 
 func (s *Schedule) matchesDay(t time.Time) bool {
-	domMatch := s.days&(1<<uint(t.Day())) != 0
-	dowMatch := s.weekdays&(1<<uint(t.Weekday())) != 0
+	day := t.Day()
+	wd := t.Weekday()
+	domMatch := day >= 1 && day <= 31 && s.days&(uint64(1)<<day) != 0
+	dowMatch := wd >= time.Sunday && wd <= time.Saturday && s.weekdays&(uint64(1)<<wd) != 0
 	if !s.domWild && !s.dowWild {
 		return domMatch || dowMatch
 	}
@@ -272,9 +276,9 @@ func (s *Schedule) matchesDay(t time.Time) bool {
 }
 
 func (s *Schedule) matchesHour(h int) bool {
-	return s.hours&(1<<uint(h)) != 0
+	return h >= 0 && h < 24 && s.hours&(uint64(1)<<h) != 0
 }
 
 func (s *Schedule) matchesMinute(m int) bool {
-	return s.minutes&(1<<uint(m)) != 0
+	return m >= 0 && m < 60 && s.minutes&(uint64(1)<<m) != 0
 }

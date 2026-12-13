@@ -292,8 +292,8 @@ npm run check
 - **Phase 3 — Advanced Orchestration & Resource Governance**
   - [x] **Workload Container Resource Quotas**: Enforced CPU, memory (`512m` default), and PIDs limits on `CONTAINER` workloads via `execution-worker`.
   - [x] **Cron & Timezone Scheduling Engine**: Standard 5-field cron, `@every`/named presets, and IANA timezone-to-UTC normalization (`internal/pkg/cron`).
-  - [ ] **Cron Workflow API & Dashboard Integration**: Expose cron expressions and timezone selectors in workflow protobufs, HTTP API, and dashboard UI.
-  - [ ] **DAG / Chained Workflows**: Parent-child job dependencies (`depends_on`), conditional branching (`on_success` / `on_failure`), and artifact passing.
+  - [x] **DAG Dependency & Branching Engine**: Cycle detection, deterministic topological sort, and `ON_SUCCESS`/`ON_FAILURE`/`ALWAYS` step readiness (`internal/pkg/dag`).
+  - [ ] **Workflow API & Dashboard Integration**: Expose cron expressions, timezones, and DAG edges in workflow protobufs, HTTP API, and dashboard UI.
 - **Phase 4 — Enterprise Multi-Tenancy & Integrations**
   - [ ] **Workspaces & RBAC**: Organization isolation, role-based access control (`Admin`, `Operator`, `Viewer`), and scoped API keys for CI/CD.
   - [ ] **Pluggable Alerting Channels**: Outbound signed webhooks, Slack, PagerDuty, and SMTP notifications for job lifecycle events.

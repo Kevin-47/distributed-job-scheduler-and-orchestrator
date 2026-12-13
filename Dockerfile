@@ -62,8 +62,7 @@ USER app
 
 LABEL org.opencontainers.image.title="distributed-job-scheduler-and-orchestrator"
 LABEL org.opencontainers.image.authors="kevingeorge"
-LABEL org.opencontainers.image.source="https://github.com/hitesh22rana/chronoverse"
-LABEL org.opencontainers.image.description="Chronoverse ${NAME}"
-LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.source="https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator"
+LABEL org.opencontainers.image.description="distributed-job-scheduler-and-orchestrator ${NAME}"
 
 CMD ["/bin/service"]

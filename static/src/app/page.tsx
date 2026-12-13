@@ -124,10 +124,6 @@ const faq = [
     question: "What does it need to run?",
     answer: "Docker for local work and Kubernetes for production. Go services and workers sit behind an HTTP and gRPC API, with Kafka for events, PostgreSQL for state, Redis for sessions and live logs, and ClickHouse with Meilisearch for retained search.",
   },
-  {
-    question: "How is it licensed?",
-    answer: "MIT. You run it on your own machines, and you keep the data it produces. There is no hosted tier and no account to create.",
-  },
 ];
 
 const structuredData = {
@@ -136,11 +132,10 @@ const structuredData = {
     {
       "@type": "SoftwareSourceCode",
       "@id": `${SITE_URL}/#software`,
-      name: "Chronoverse",
+      name: "distributed-job-scheduler-and-orchestrator",
       description: "A self-hosted distributed scheduler for heartbeat checks and container workloads with replay-safe execution, searchable logs, and full observability.",
       url: sitePageUrl(),
       codeRepository: REPOSITORY_URL,
-      license: "https://opensource.org/license/mit",
       programmingLanguage: ["Go", "TypeScript"],
       runtimePlatform: ["Docker", "Kubernetes"],
       datePublished: SITE_PUBLISHED,

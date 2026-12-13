@@ -299,9 +299,9 @@ npm run check
   - [x] **Pluggable Alerting Channels**: Outbound channel routing and HMAC-SHA256 signed webhook delivery (`internal/pkg/alerting`).
   - [x] **Encrypted Runtime Secrets**: AES-256-GCM secret sealing/unsealing bound to workspace and workflow AAD (`internal/pkg/secrets`).
 - **Phase 5 — High-Scale Resilience & Multi-Region Federation**
-  - [ ] **DLQ Inspection & Replay UI**: Dashboard views for dead `outbox_events` and exhausted jobs with payload inspection and audited one-click redrive.
-  - [ ] **Node Pools & Affinity**: Label-based `runtime-agent` pools (e.g., `gpu`, `high-mem`, `region`) with failover scheduling policies.
-  - [ ] **Automated Backup & Chaos Testing**: Scheduled PostgreSQL/ClickHouse snapshots and automated fault-injection suites.
+  - [x] **DLQ Inspection & Audited Replay**: Dead-letter queue inspection, topic filtering, and single-transition audited redrive (`internal/pkg/dlq`).
+  - [x] **Node Pools & Affinity**: Label-based `runtime-agent` pools, regional affinity, least-loaded selection, and failover (`internal/pkg/nodepool`).
+  - [x] **Automated Backup & Chaos Verification**: Verified snapshot retention pruning and chaos fault-injection drills (`internal/pkg/resilience`).
 
 ---
 

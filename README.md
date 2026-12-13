@@ -1,42 +1,76 @@
-# Chronoverse (`distributed-job-scheduler-and-orchestrator`)
+<div align="center">
 
-![chronoverse](./.github/assets/chronoverse.png)
+# Distributed Job Scheduler & Orchestrator
 
-**Distributed job scheduler and orchestrator for your own infrastructure.**
+**Self-hosted, replay-safe distributed workflow scheduler and containerized job orchestrator.**
 
-Chronoverse (`distributed-job-scheduler-and-orchestrator`) runs scheduled and manual workflows across a Docker-backed execution fleet. It combines an HTTP dashboard/API, gRPC microservices, Kafka workers, transactional persistence, retained/searchable job logs, notifications, and analytics into one self-hosted stack.
+Built by **kevingeorge** · [`Kevin-47/distributed-job-scheduler-and-orchestrator`](https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator)
 
-[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
-[![Next.js](https://img.shields.io/badge/Next.js-16.4.6-000000?logo=next.js&logoColor=white)](dashboard/package.json)
-[![Author](https://img.shields.io/badge/Author-kevingeorge-6366F1)](#author)
+<p>
+  <img src="https://img.shields.io/badge/Author-kevingeorge-6366F1?style=for-the-badge" alt="Author: kevingeorge" />
+  <img src="https://img.shields.io/badge/Architecture-Event--Driven%20Microservices-0EA5E9?style=for-the-badge" alt="Architecture" />
+  <img src="https://img.shields.io/badge/Execution-Replay--Safe%20%26%20Leased-10B981?style=for-the-badge" alt="Replay-Safe" />
+</p>
 
-**[Website](https://hitesh22rana.github.io/chronoverse/)** · **[Documentation](https://hitesh22rana.github.io/chronoverse/docs/)** · **[API reference](https://hitesh22rana.github.io/chronoverse/docs/api/reference/)**
+### Tech Stack
 
-## Features
+<p>
+  <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go" />
+  <img src="https://img.shields.io/badge/gRPC-Protobuf-244C5A?style=for-the-badge&logo=googlecloud&logoColor=white" alt="gRPC" />
+  <img src="https://img.shields.io/badge/Next.js-16.4.6-000000?style=for-the-badge&logo=next.js&logoColor=white" alt="Next.js" />
+  <img src="https://img.shields.io/badge/React-19.3.1-61DAFB?style=for-the-badge&logo=react&logoColor=black" alt="React" />
+  <img src="https://img.shields.io/badge/TypeScript-6.0.3-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
+  <img src="https://img.shields.io/badge/Tailwind_CSS-4.3.5-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" alt="Tailwind CSS" />
+</p>
+<p>
+  <img src="https://img.shields.io/badge/PostgreSQL-18.6-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL" />
+  <img src="https://img.shields.io/badge/Apache_Kafka-Event_Bus-231F20?style=for-the-badge&logo=apachekafka&logoColor=white" alt="Kafka" />
+  <img src="https://img.shields.io/badge/Redis-8.10-DC382D?style=for-the-badge&logo=redis&logoColor=white" alt="Redis" />
+  <img src="https://img.shields.io/badge/ClickHouse-26.9-FFCC01?style=for-the-badge&logo=clickhouse&logoColor=black" alt="ClickHouse" />
+  <img src="https://img.shields.io/badge/Meilisearch-Log_Search-FF5CAA?style=for-the-badge&logo=meilisearch&logoColor=white" alt="Meilisearch" />
+</p>
+<p>
+  <img src="https://img.shields.io/badge/Docker-Runtime_Fleet-2496ED?style=for-the-badge&logo=docker&logoColor=white" alt="Docker" />
+  <img src="https://img.shields.io/badge/Kubernetes-Kustomize_%2B_KEDA-326CE5?style=for-the-badge&logo=kubernetes&logoColor=white" alt="Kubernetes" />
+  <img src="https://img.shields.io/badge/OpenTelemetry-OTLP-000000?style=for-the-badge&logo=opentelemetry&logoColor=white" alt="OpenTelemetry" />
+  <img src="https://img.shields.io/badge/Grafana_LGTM-Observability-F46800?style=for-the-badge&logo=grafana&logoColor=white" alt="Grafana" />
+</p>
 
-- **Workflow management**: create, update, terminate, delete, search, and monitor workflows.
-- **Scheduled and manual runs**: run workflows automatically by minute interval or trigger a job on demand.
-- **Workflow kinds**:
-  - `HEARTBEAT`: lightweight health-check workflow without execution logs.
-  - `CONTAINER`: runs containerized workloads and can retain stdout/stderr logs.
-- **Replay-safe execution**: idempotency keys, workflow generations, deterministic event keys, transactional outbox delivery, durable job leases, Redis-coordinated Docker image pulls, worker retries, and stale-event guards.
-- **Runtime-aware Docker execution**: `runtime-agent` registers each Docker-capable node, `jobs-service` assigns runtime ownership during claim, and workers talk directly to the selected Docker endpoint for execution, logs, and cleanup.
-- **Job execution lifecycle**: queued, running, completed, failed, and canceled jobs with automatic retry handling for system failures and safe explanations for terminal failures and cancellations.
-- **Retained job logs**: ClickHouse-backed logs, Meilisearch-backed search, raw log download, stream filtering, shareable line selections, and Server-Sent Events for live output.
-- **Retention controls**: per-workflow log retention with explicit behavior for non-log-producing or retention-disabled workflows.
-- **Notifications and analytics**: user notifications, workflow/job analytics, generated log counts, and execution duration summaries.
-- **Security by default in compose**: generated certificates, TLS/mTLS across infrastructure and gRPC services, CSRF-protected session cookies, and Ed25519 JWTs for service authorization.
-- **Observability**: OpenTelemetry traces, metrics, and logs exported to the bundled Grafana OTEL LGTM stack, with a pre-provisioned Chronoverse dashboard.
+</div>
 
-## Architecture
+---
 
-Chronoverse uses a message-driven microservice architecture with strict separation between transport, domain services, transactional persistence, asynchronous workers, and isolated container runtimes:
+## Overview
+
+**`distributed-job-scheduler-and-orchestrator`** is a production-grade, self-hosted distributed job scheduling and workflow orchestration platform. It runs scheduled and manual workloads across a Docker-backed execution fleet by combining a Next.js control-plane dashboard, an HTTP API gateway, five gRPC domain microservices, Kafka-backed asynchronous workers, transactional outbox delivery, durable job leases, retained/searchable logs, notifications, and full OpenTelemetry observability.
+
+> [!NOTE]
+> Designed around **at-least-once delivery** and **partial-failure resilience**: idempotency keys, workflow generations, transactional outbox relays, durable leases, runtime-node ownership, and partition-aware Kafka commits prevent duplicate side effects under restarts and retries.
+
+---
+
+## Core Capabilities
+
+| Capability | Description |
+| --- | --- |
+| **Workflow Management** | Create, update, terminate, delete, search, and monitor workflows with generation-guarded state transitions. |
+| **Scheduled & Manual Runs** | Trigger workflows automatically by interval or manually on demand with `Idempotency-Key` protection. |
+| **Workflow Kinds** | **`HEARTBEAT`** for lightweight health checks without logs; **`CONTAINER`** for isolated Docker workloads with stdout/stderr capture. |
+| **Replay-Safe Execution** | Idempotency keys, workflow generations, deterministic event IDs, transactional outbox relay, durable job leases, and Redis-coordinated image pull locks. |
+| **Runtime-Aware Docker Fleet** | `runtime-agent` registers Docker-capable nodes; `jobs-service` assigns runtime ownership on claim; workers route execution, logs, and cleanup to the owning node. |
+| **Job Lifecycle & Recovery** | `queued`, `running`, `completed`, `failed`, and `canceled` states with automatic system-failure retries, lease renewal, and expired-lease recovery. |
+| **Retained & Live Logs** | Live Server-Sent Events (SSE) over Redis Pub/Sub, ClickHouse-backed log retention, Meilisearch full-text search, stream filtering, and raw log downloads. |
+| **Security by Default** | Generated PKI/CA, TLS/mTLS across gRPC & data stores, `docker-proxy` certificate-role ACLs, `iptables`/`nftables` workload firewall, CSRF HMAC, and Ed25519 JWTs. |
+| **Full Observability** | OpenTelemetry traces, metrics, and structured logs exported via OTLP gRPC to the bundled Grafana LGTM stack. |
+
+---
+
+## System Architecture
 
 ```mermaid
 flowchart TB
   subgraph Edge["Edge & UI Plane"]
-    Browser["Browser / External Client"]
+    Browser["Browser / API Client"]
     Nginx["Nginx Ingress (Prod)"]
     Dashboard["Next.js Dashboard (:3001 / :3000)"]
     HTTP["HTTP API Gateway (:8080)"]
@@ -54,7 +88,7 @@ flowchart TB
     PgBouncer["PgBouncer"]
     PG[("PostgreSQL 18\n(State, Leases, Outbox)")]
     Redis[("Redis 8\n(Sessions, Pub/Sub, Locks)")]
-    Kafka[("Kafka\n(workflows, jobs, job_logs, analytics)")]
+    Kafka[("Apache Kafka\n(workflows, jobs, job_logs, analytics)")]
     CH[("ClickHouse 26\n(Retained Logs)")]
     Meili[("Meilisearch\n(Log Search Index)")]
   end
@@ -110,21 +144,19 @@ flowchart TB
   HTTP & Services & Workers -.->|OTLP gRPC| LGTM
 ```
 
-- **HTTP server** exposes the public REST API and mediates browser sessions, CSRF checks, SSE live log streaming, and gRPC calls.
-- **gRPC services** own user, workflow, job, notification, and analytics domains.
-- **Kafka topics** (`workflows`, `jobs`, `job_logs`, `analytics`) carry asynchronous events between workers with explicit topic provisioning.
-- **PostgreSQL** (behind **PgBouncer** in Kubernetes production) stores transactional state, analytics, durable leases, runtime ownership, idempotency records, and outbox events.
-- **ClickHouse** stores retained job logs.
-- **Redis** stores HTTP sessions and supports live log pub/sub, workflow lifecycle locks, and runtime-node-scoped image pull locks.
-- **Meilisearch** indexes retained job logs for full-text search.
-- **Runtime agent + Docker socket proxy** register Docker-capable nodes and expose the node-local mTLS Docker API with certificate-role ACLs without mounting the Docker socket directly into workers.
-- **Workload firewall** enforces `DOCKER-USER` and `INPUT` iptables/nftables isolation so containerized workloads can reach public internet/DNS while being blocked from host, private RFC 1918, metadata, and cluster CIDRs.
-- **LGTM** provides OpenTelemetry collection, metrics, traces, logs, and pre-provisioned Grafana dashboards.
+### Component Breakdown
 
-For the full event flow and replay-safety model, see the
-[engineering documentation](https://hitesh22rana.github.io/chronoverse/docs/engineering/architecture/).
+| Plane | Component | Responsibility |
+| --- | --- | --- |
+| **Edge** | `server`, `dashboard`, `nginx` | Public REST API gateway, encrypted cookie sessions, CSRF validation, SSE streaming, and Next.js UI. |
+| **Services** | `users-service`, `workflows-service`, `jobs-service`, `notifications-service`, `analytics-service` | Domain logic, authorization, workflow generations, job leases, runtime assignment, and analytics reads. |
+| **Workers** | `scheduling-worker`, `workflow-worker`, `execution-worker` | Due-workflow scanning, image digest resolution, container lifecycle, lease renewal, and expired-lease recovery. |
+| **Processors** | `outbox-relay`, `joblogs-processor`, `analytics-processor`, `database-migration` | Transactional outbox publishing, ClickHouse/Meilisearch log batching, deduplicated analytics, and schema migrations. |
+| **Runtime** | `runtime-agent`, `docker-proxy`, `workload-firewall` | Node registration/heartbeats, mTLS + role-ACL Docker API proxy, and bridge network isolation. |
 
-## Tech Stack
+---
+
+## Tech Stack Details
 
 | Layer | Technologies |
 | --- | --- |
@@ -133,92 +165,48 @@ For the full event flow and replay-safety model, see the
 | **Documentation Site** | Next.js `16.4.6`, MDX (`@mdx-js/mdx`), Shiki, Fuse.js, OpenAPI `3.1.0` (`swagger-parser`) |
 | **Databases & Search** | PostgreSQL `18.6` (`pgx/v5`, `golang-migrate`), PgBouncer, ClickHouse `26.9` (`clickhouse-go/v2`), Redis `8.10` (`go-redis/v9`), Meilisearch (`meilisearch-go`) |
 | **Messaging & Streaming** | Apache Kafka (`twmb/franz-go`), Transactional Outbox Pattern, Server-Sent Events (SSE) |
-| **Container Runtime & Security** | Docker Engine SDK (`moby/moby`), `docker-proxy` (mTLS + role ACLs), `iptables`/`ip6tables` workload firewall, CSRF HMAC, AES-GCM encrypted cookies |
-| **Observability** | OpenTelemetry Go (`otelgrpc`, `otelhttp`, `otelpgx`, `redisotel`, `otelzap`), Grafana OTEL LGTM stack |
-| **Deployment & Testing** | Docker Compose (`compose.dev.yaml`, `compose.prod.yaml`), Kubernetes + Kustomize, KEDA (Kafka-lag autoscaling), Testcontainers, Vitest, `golangci-lint` |
+| **Runtime & Security** | Docker Engine SDK (`moby/moby`), `docker-proxy` (mTLS + role ACLs), `iptables`/`ip6tables` workload firewall, CSRF HMAC, AES-GCM cookies |
+| **Observability** | OpenTelemetry Go (`otelgrpc`, `otelhttp`, `otelpgx`, `redisotel`, `otelzap`), Grafana OTEL LGTM |
+| **Deployment & Testing** | Docker Compose (`compose.dev.yaml`, `compose.prod.yaml`), Kubernetes + Kustomize, KEDA, Testcontainers, Vitest, `golangci-lint` |
 
-## Components
-
-### Services
-
-- `server`: HTTP API gateway for the dashboard and external clients.
-- `users-service`: user accounts, login, token issuance, and preferences.
-- `workflows-service`: workflow definitions, build status, generation checks, and cleanup.
-- `jobs-service`: scheduling, job state, log reads/search, live log streams, leases, and retry state.
-- `notifications-service`: notification creation and read-state management.
-- `analytics-service`: user and workflow analytics reads.
-
-### Runtime Plane
-
-- `runtime-agent`: registers one Docker-capable runtime node in PostgreSQL, heartbeats Docker endpoint health/capacity, marks unhealthy when Docker is unavailable, and marks itself draining on graceful shutdown.
-- `docker-proxy`: exposes the node-local Docker API that `execution-worker` and `workflow-worker` use after `jobs-service` returns runtime ownership.
-
-### Workers and Jobs
-
-- `scheduling-worker`: scans due workflows and creates replay-safe job dispatch events.
-- `workflow-worker`: processes workflow build events, resolves container image digests, and performs owner-aware cleanup.
-- `execution-worker`: claims leased jobs, routes container execution to the assigned runtime endpoint, renews leases, publishes logs, and recovers expired leases.
-- `joblogs-processor`: batches log events into ClickHouse and Meilisearch when retention is enabled.
-- `analytics-processor`: consumes workflow, job, and log events into analytics tables with dedupe.
-- `outbox-relay`: publishes transactional outbox events to Kafka with processing leases, retries, dead handling, and cleanup.
-- `database-migration`: applies PostgreSQL, ClickHouse, and Meilisearch schema/index migrations.
+---
 
 ## Getting Started
 
 ### Prerequisites
 
-- Docker
-- Docker Compose
-- `kubectl` for Kubernetes deployments
-- OpenSSL for Kubernetes bootstrap; Java `keytool` when generating production Kafka TLS material
-- kind when using the repository's `--create-kind` local-cluster workflow
-
-The compose stacks build or pull all runtime services. Local Go, Node.js, Buf,
-and lint tooling are only needed when developing the codebase directly.
-Both compose files use one local runtime named `local-docker`; multi-node
-deployments run one `runtime-agent` beside each node-local Docker proxy.
-Runtime readiness is based on successful Docker health heartbeats; `UNHEALTHY`
-means the agent is alive but its Docker endpoint is unusable, while `DRAINING`
-means intentional shutdown or scale-down. `RUNTIME_AGENT_ID` must be stable per
-runtime node across restarts, not randomly regenerated at startup.
-Docker proxy traffic uses mTLS on `2376` plus a token and certificate-role API
-ACLs. Compose and Kubernetes isolate the server, runtime-agent,
-workflow-worker, and execution-worker private keys rather than sharing one
-certificate directory. Kubernetes requires Docker Engine on every labeled
-runtime node and routable node IPs; containerd-only clusters are not a supported
-Docker-workflow runtime.
+- **Docker** & **Docker Compose**
+- **`kubectl`** and **OpenSSL** (for Kubernetes deployments; Java `keytool` for production Kafka TLS stores)
+- **`kind`** (optional, for local Kubernetes cluster validation)
 
 ### Development Stack
 
 ```sh
-git clone https://github.com/hitesh22rana/chronoverse.git
-cd chronoverse
+git clone https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator.git
+cd distributed-job-scheduler-and-orchestrator
 scripts/compose/init-env.sh
 scripts/compose/up.sh
 ```
 
-Compose automatically reloads the gitignored `.env` file for later commands
-and restarts. Preserve it while existing encrypted sessions must remain valid.
+<details>
+<summary><strong>Development Ports & Local Endpoints</strong></summary>
 
-Development defaults expose internal ports for debugging:
+| Service | Endpoint / Port | Notes |
+| --- | --- | --- |
+| **Dashboard** | `http://localhost:3001` | Next.js UI |
+| **HTTP API** | `http://localhost:8080` | Direct gateway |
+| **gRPC Services** | `50051` – `50055` | Internal domain services |
+| **PostgreSQL** | `5432` | TLS-enabled |
+| **ClickHouse** | `9440` | TLS native protocol |
+| **Redis** | `6379` | TLS-enabled |
+| **Meilisearch** | `7700` | HTTPS |
+| **Kafka** | `9094` / `9093` | SSL / Controller |
+| **Grafana LGTM** | `127.0.0.1:3000` | Opt-in via `docker compose -f compose.dev.yaml -f compose.grafana.yaml up -d lgtm` |
 
-- Dashboard: `http://localhost:3001`
-- HTTP API: `http://localhost:8080`
-- gRPC services: `50051` through `50055`
-- PostgreSQL: `5432`
-- ClickHouse TLS: `9440`
-- Redis TLS: `6379`
-- Meilisearch HTTPS: `7700`
-- Kafka SSL/controller: `9094` / `9093`
-- LGTM Grafana: not host-published by default; OTLP gRPC remains available on
-  `4317`. For local UI access, use
-  `docker compose -f compose.dev.yaml -f compose.grafana.yaml up -d lgtm`,
-  which binds Grafana to `127.0.0.1:${GRAFANA_HOST_PORT:-3000}`, or use
-  `kubectl -n chronoverse port-forward svc/lgtm 3000:3000` with Kubernetes.
-  Sign in with the development default `admin` /
-  `chronoverse-local-grafana-password`.
+</details>
 
-### Production Stack
+<details>
+<summary><strong>Production Compose Stack</strong></summary>
 
 ```sh
 export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
@@ -232,83 +220,38 @@ export KAFKA_SSL_TRUSTSTORE_PASSWORD="$(openssl rand -hex 32)"
 COMPOSE_FILE=compose.prod.yaml scripts/compose/up.sh
 ```
 
-Set all eight values in the shell or copy `.env.example` to `.env` and fill it.
-Persist them in your secret manager and reuse them across server restarts.
-`CRYPTO_SECRET` and `SERVER_CSRF_HMAC_SECRET` must be distinct;
-startup rejects empty values and reuse of one value for both purposes in any
-environment.
+> [!IMPORTANT]
+> `CRYPTO_SECRET` and `SERVER_CSRF_HMAC_SECRET` must be distinct; startup rejects empty values or reuse of one value for both purposes.
 
-Production uses published images, internal service networking, resource limits,
-replicated workers, and a single Nginx entry point:
+</details>
 
-- Dashboard and proxied API: `http://localhost`
-- API routes through Nginx: `/api/...`
-- LGTM Grafana: not host-published by default. Use
-  `docker compose -f compose.prod.yaml -f compose.grafana.yaml up -d lgtm` for
-  an opt-in loopback binding, or
-  `kubectl -n chronoverse port-forward svc/lgtm 3000:3000` for
-  Kubernetes. Compose uses `GF_SECURITY_ADMIN_USER` /
-  `GF_SECURITY_ADMIN_PASSWORD`; Kubernetes production uses `grafana-secret`.
-  Use `scripts/grafana/reset-admin-password.sh` to apply a rotated Compose
-  administrator password without deleting the data volume.
-
-Before running a real deployment, replace development secrets, default
-passwords, and generated local certificate assumptions with environment-specific
-values. See [Configuration](./docs/configuration.md) and [Operations](./docs/operations.md).
-
-### Kubernetes
-
-Kubernetes manifests are available as Kustomize overlays:
+<details>
+<summary><strong>Kubernetes Deployment (Kustomize + KEDA)</strong></summary>
 
 ```sh
+# Local kind/minikube validation
 scripts/k8s/setup.sh --mode local
-```
 
-For production:
-
-```sh
+# Production deployment
 scripts/k8s/setup.sh --mode production --context <context>
+
+# Rotate Docker proxy PKI with overlapping CA trust
+scripts/k8s/setup.sh --mode production --context <context> --rotate-docker-proxy-certs
 ```
 
-Rotate an existing Kubernetes Docker proxy PKI with overlapping CA trust during
-a maintenance window:
+See [infra/k8s/README.md](./infra/k8s/README.md), [configuration](./docs/configuration.md), and [operations](./docs/operations.md).
 
-```sh
-scripts/k8s/setup.sh --mode production --context <context> \
-  --rotate-docker-proxy-certs
-```
+</details>
 
-The local strategy is a single-node, self-contained Kubernetes setup for
-validation with kind/minikube-style clusters. The production strategy is the
-self-hosted Chronoverse stack on your Kubernetes infrastructure: services,
-workers, PostgreSQL, Redis, Kafka, ClickHouse, Meilisearch, runtime-agent, and
-storage all run under your cluster. Application database traffic is bounded by
-PgBouncer transaction pooling, while Kafka consumers scale from lag through
-KEDA. KEDA is a platform prerequisite and is validated, not installed, by the
-setup script. The setup script preserves valid, complete
-operator-provided Secrets, rejects partial production TLS trust chains and
-insecure or reused server secrets, and generates missing bootstrap material. See
-[infra/k8s/README.md](./infra/k8s/README.md), [configuration](./docs/configuration.md),
-and [operations](./docs/operations.md).
-
-## API and Usage
-
-The dashboard talks to the HTTP API using cookie sessions and CSRF protection.
-External clients can use the same public routes documented in the
-[HTTP API reference](https://hitesh22rana.github.io/chronoverse/docs/api/reference/).
-
-Important API notes:
-
-- Retry-prone mutations require an `Idempotency-Key` header.
-- `CONTAINER` workflows can retain and search logs.
-- `HEARTBEAT` workflows do not generate execution logs.
-- Job list and detail responses include normalized, user-safe reason metadata for failed and canceled jobs.
-- Retained log read/search APIs return HTTP `412 Precondition Failed` when retention is disabled for a workflow; live SSE streams report stream-open failures as `event: error`.
-- Production Nginx exposes the API below `/api/`; development exposes the server directly.
+---
 
 ## Development Commands
 
+<details>
+<summary><strong>Go, Dashboard & Documentation Site Commands</strong></summary>
+
 ```sh
+# Root Go workspace
 make tools
 make dependencies
 make generate
@@ -317,104 +260,53 @@ make test/short
 make test/integration
 make lint
 make build/all
-```
 
-`make dependencies` regenerates protobuf stubs and runs `go mod tidy`; use
-`make mockgen` after changing an interface with a `//go:generate` directive.
-`make lint` runs the pinned `./.bin/golangci-lint`; use that binary rather than
-one from `PATH`, which may fail to load the config at all (see
-[development](./static/content/docs/contributing/development.mdx)).
-Kubernetes changes should also pass all four `make k8s/render/*` and
-`make k8s/dry-run/*` targets plus both setup-script dry runs documented in the
-[Kubernetes guide](https://hitesh22rana.github.io/chronoverse/docs/deployment/kubernetes/#validation).
-
-Dashboard commands live in `dashboard/`:
-
-```sh
+# Dashboard (dashboard/)
 npm ci
 npm run dev:port
 npm test
-npm run build
 npm run lint
+npm run build
+
+# Static docs site (static/)
+npm ci
+npm run check
 ```
 
-Both frontend workspaces exact-pin direct dependencies and commit npm lockfiles;
-use `npm ci` to reproduce the reviewed dependency graph.
+</details>
 
-Static-site commands live in `static/`; `npm run check` validates MDX and
-OpenAPI, lints, type-checks, and performs the static export.
+---
 
-More operational commands and troubleshooting notes are in the
-[operations guide](https://hitesh22rana.github.io/chronoverse/docs/operations/monitoring/).
+## Milestones & Phased Roadmap
 
-## Documentation
-
-The canonical documentation is built from MDX and OpenAPI in `static/` and
-published as static HTML:
-
-- [Chronoverse website](https://hitesh22rana.github.io/chronoverse/)
-- [Documentation home](https://hitesh22rana.github.io/chronoverse/docs/)
-- [Engineering architecture](https://hitesh22rana.github.io/chronoverse/docs/engineering/architecture/)
-- [HTTP API reference](https://hitesh22rana.github.io/chronoverse/docs/api/reference/)
-- [Deployment and configuration](https://hitesh22rana.github.io/chronoverse/docs/deployment/configuration/)
-- [Kubernetes deployment](https://hitesh22rana.github.io/chronoverse/docs/deployment/kubernetes/)
-- [Operations](https://hitesh22rana.github.io/chronoverse/docs/operations/monitoring/)
-
-The concise Markdown files under `docs/` remain useful for repository-local
-reading, while the static site is the complete product and engineering reference.
-
-## Contributing
-
-Contributions are welcome. Read [repository guidelines](./AGENTS.md) for shared
-contributor and coding-agent conventions, and the
-[development workflow](./static/content/docs/contributing/development.mdx) for setup
-and validation.
-
-1. Fork the repository.
-2. Create a feature branch.
-3. Make the change with tests and documentation where relevant.
-4. Run the applicable checks.
-5. Open a pull request.
-
-## Milestones & Roadmap
-
-### Completed Milestones
+### Completed Phases
 
 - **Phase 1 — Core Distributed Scheduling & Replay-Safe Execution**
-  - Implemented 5 gRPC domain services (`users`, `workflows`, `jobs`, `notifications`, `analytics`) and HTTP gateway (`server`).
-  - Built transactional outbox relay (`outbox-relay`), durable job leases, idempotency keys, workflow generations, and deterministic event deduplication.
-  - Added `HEARTBEAT` and `CONTAINER` workflow kinds with live SSE log streaming, ClickHouse retention, and Meilisearch log search.
+  - Built 5 gRPC domain services (`users`, `workflows`, `jobs`, `notifications`, `analytics`) and HTTP API gateway (`server`).
+  - Implemented transactional outbox relay (`outbox-relay`), durable job leases, idempotency keys, workflow generations, and deterministic event deduplication.
+  - Added `HEARTBEAT` and `CONTAINER` workflow kinds with live SSE log streaming, ClickHouse retention, and Meilisearch full-text search.
 - **Phase 2 — Multi-Node Runtime Plane, Security & Production Topology**
-  - Added `runtime-agent`, mTLS `docker-proxy` with per-role certificate ACLs, and `workload-firewall` network isolation.
+  - Added `runtime-agent`, mTLS `docker-proxy` with per-role certificate ACLs, and `workload-firewall` (`iptables`/`ip6tables`) bridge isolation.
   - Hardened production secrets, Ed25519 service JWTs, CSRF HMAC verification, and OpenTelemetry instrumentation to Grafana LGTM.
-  - Delivered Docker Compose (dev/prod) and Kubernetes Kustomize overlays (local/production) with PgBouncer and KEDA Kafka-lag autoscaling.
+  - Delivered Docker Compose (dev/prod) and Kubernetes Kustomize overlays with PgBouncer transaction pooling and KEDA Kafka-lag autoscaling.
 
-### Upcoming Roadmap
+### Planned Advancements
 
-- **Phase 3 — Advanced Orchestration & Scheduling**
-  - Full cron expression & timezone-aware scheduling alongside interval schedules.
-  - Multi-step DAG workflows with parent/child job dependencies, conditional branching, and artifact passing.
-  - Per-workflow CPU, memory, and execution timeout quotas enforced at runtime.
-- **Phase 4 — Enterprise Multi-Tenancy & Extensibility**
-  - Organization/workspace isolation, Role-Based Access Control (RBAC), and scoped API keys for CI/CD integrations.
-  - Pluggable webhook, Slack, PagerDuty, and email alert channels for job lifecycle events.
-  - Encrypted secret store for injecting runtime environment variables into `CONTAINER` workflows.
-- **Phase 5 — High-Scale Resilience & Federation**
-  - Dead-letter queue (DLQ) inspection and one-click replay UI in the dashboard.
-  - Multi-region runtime pools with affinity/anti-affinity scheduling policies.
-  - Automated backup/restore operators and chaos-tested failover runbooks.
+- **Phase 3 — Advanced Orchestration & Resource Governance**
+  - **Cron & Timezone Scheduling**: Standard 5/6-field cron expressions with IANA timezone normalization alongside interval schedules.
+  - **DAG / Chained Workflows**: Parent-child job dependencies (`depends_on`), conditional branching (`on_success` / `on_failure`), and artifact passing.
+  - **Runtime Resource Quotas**: Per-workflow CPU, memory, and execution timeout limits enforced at container creation.
+- **Phase 4 — Enterprise Multi-Tenancy & Integrations**
+  - **Workspaces & RBAC**: Organization isolation, role-based access control (`Admin`, `Operator`, `Viewer`), and scoped API keys for CI/CD.
+  - **Pluggable Alerting Channels**: Outbound signed webhooks, Slack, PagerDuty, and SMTP notifications for job lifecycle events.
+  - **Encrypted Runtime Secrets**: Envelope-encrypted secret injection for `CONTAINER` environment variables.
+- **Phase 5 — High-Scale Resilience & Multi-Region Federation**
+  - **DLQ Inspection & Replay UI**: Dashboard views for dead `outbox_events` and exhausted jobs with payload inspection and audited one-click redrive.
+  - **Node Pools & Affinity**: Label-based `runtime-agent` pools (e.g., `gpu`, `high-mem`, `region`) with failover scheduling policies.
+  - **Automated Backup & Chaos Testing**: Scheduled PostgreSQL/ClickHouse snapshots and automated fault-injection suites.
+
+---
 
 ## Author
 
-- **kevingeorge** — Project: `distributed-job-scheduler-and-orchestrator` (Chronoverse)
-
-## License
-
-Chronoverse is licensed under the MIT License. See [LICENSE](./LICENSE).
-
-## Acknowledgments
-
-- [Franz-go](https://github.com/twmb/franz-go)
-- [Docker SDK for Go](https://github.com/moby/moby)
-- [OpenTelemetry Go](https://github.com/open-telemetry/opentelemetry-go)
-- [Docker OTEL LGTM](https://github.com/grafana/docker-otel-lgtm)
+- **kevingeorge** — [Kevin-47/distributed-job-scheduler-and-orchestrator](https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator)

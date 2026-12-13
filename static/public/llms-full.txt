@@ -1909,6 +1909,9 @@ openapi: 3.1.0
 info:
   title: Chronoverse HTTP API
   version: 1.0.0
+  x-project: distributed-job-scheduler-and-orchestrator
+  contact:
+    name: kevingeorge
   description: |
     Public session-authenticated API exposed by the Chronoverse HTTP gateway.
     The gateway sends `Cache-Control: no-store` on authenticated GET routes

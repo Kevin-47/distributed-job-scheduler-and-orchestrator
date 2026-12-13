@@ -4,15 +4,12 @@
 
 **Self-hosted, replay-safe distributed workflow scheduler and containerized job orchestrator.**
 
-Built by **kevingeorge** · [`Kevin-47/distributed-job-scheduler-and-orchestrator`](https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator)
+[`Kevin-47/distributed-job-scheduler-and-orchestrator`](https://github.com/Kevin-47/distributed-job-scheduler-and-orchestrator)
 
 <p>
-  <img src="https://img.shields.io/badge/Author-kevingeorge-6366F1?style=for-the-badge" alt="Author: kevingeorge" />
   <img src="https://img.shields.io/badge/Architecture-Event--Driven%20Microservices-0EA5E9?style=for-the-badge" alt="Architecture" />
   <img src="https://img.shields.io/badge/Execution-Replay--Safe%20%26%20Leased-10B981?style=for-the-badge" alt="Replay-Safe" />
 </p>
-
-### Tech Stack
 
 <p>
   <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=for-the-badge&logo=go&logoColor=white" alt="Go" />
@@ -282,28 +279,28 @@ npm run check
 ### Completed Phases
 
 - **Phase 1 — Core Distributed Scheduling & Replay-Safe Execution**
-  - Built 5 gRPC domain services (`users`, `workflows`, `jobs`, `notifications`, `analytics`) and HTTP API gateway (`server`).
-  - Implemented transactional outbox relay (`outbox-relay`), durable job leases, idempotency keys, workflow generations, and deterministic event deduplication.
-  - Added `HEARTBEAT` and `CONTAINER` workflow kinds with live SSE log streaming, ClickHouse retention, and Meilisearch full-text search.
+  - [x] Built 5 gRPC domain services (`users`, `workflows`, `jobs`, `notifications`, `analytics`) and HTTP API gateway (`server`).
+  - [x] Implemented transactional outbox relay (`outbox-relay`), durable job leases, idempotency keys, workflow generations, and deterministic event deduplication.
+  - [x] Added `HEARTBEAT` and `CONTAINER` workflow kinds with live SSE log streaming, ClickHouse retention, and Meilisearch full-text search.
 - **Phase 2 — Multi-Node Runtime Plane, Security & Production Topology**
-  - Added `runtime-agent`, mTLS `docker-proxy` with per-role certificate ACLs, and `workload-firewall` (`iptables`/`ip6tables`) bridge isolation.
-  - Hardened production secrets, Ed25519 service JWTs, CSRF HMAC verification, and OpenTelemetry instrumentation to Grafana LGTM.
-  - Delivered Docker Compose (dev/prod) and Kubernetes Kustomize overlays with PgBouncer transaction pooling and KEDA Kafka-lag autoscaling.
+  - [x] Added `runtime-agent`, mTLS `docker-proxy` with per-role certificate ACLs, and `workload-firewall` (`iptables`/`ip6tables`) bridge isolation.
+  - [x] Hardened production secrets, Ed25519 service JWTs, CSRF HMAC verification, and OpenTelemetry instrumentation to Grafana LGTM.
+  - [x] Delivered Docker Compose (dev/prod) and Kubernetes Kustomize overlays with PgBouncer transaction pooling and KEDA Kafka-lag autoscaling.
 
-### Planned Advancements
+### Active & Planned Advancements
 
 - **Phase 3 — Advanced Orchestration & Resource Governance**
-  - **Cron & Timezone Scheduling**: Standard 5/6-field cron expressions with IANA timezone normalization alongside interval schedules.
-  - **DAG / Chained Workflows**: Parent-child job dependencies (`depends_on`), conditional branching (`on_success` / `on_failure`), and artifact passing.
-  - **Runtime Resource Quotas**: Per-workflow CPU, memory, and execution timeout limits enforced at container creation.
+  - [x] **Workload Container Resource Quotas**: Enforced CPU, memory (`512m` default), and PIDs limits on `CONTAINER` workloads via `execution-worker`.
+  - [ ] **Cron & Timezone Scheduling**: Standard 5/6-field cron expressions with IANA timezone normalization alongside interval schedules.
+  - [ ] **DAG / Chained Workflows**: Parent-child job dependencies (`depends_on`), conditional branching (`on_success` / `on_failure`), and artifact passing.
 - **Phase 4 — Enterprise Multi-Tenancy & Integrations**
-  - **Workspaces & RBAC**: Organization isolation, role-based access control (`Admin`, `Operator`, `Viewer`), and scoped API keys for CI/CD.
-  - **Pluggable Alerting Channels**: Outbound signed webhooks, Slack, PagerDuty, and SMTP notifications for job lifecycle events.
-  - **Encrypted Runtime Secrets**: Envelope-encrypted secret injection for `CONTAINER` environment variables.
+  - [ ] **Workspaces & RBAC**: Organization isolation, role-based access control (`Admin`, `Operator`, `Viewer`), and scoped API keys for CI/CD.
+  - [ ] **Pluggable Alerting Channels**: Outbound signed webhooks, Slack, PagerDuty, and SMTP notifications for job lifecycle events.
+  - [ ] **Encrypted Runtime Secrets**: Envelope-encrypted secret injection for `CONTAINER` environment variables.
 - **Phase 5 — High-Scale Resilience & Multi-Region Federation**
-  - **DLQ Inspection & Replay UI**: Dashboard views for dead `outbox_events` and exhausted jobs with payload inspection and audited one-click redrive.
-  - **Node Pools & Affinity**: Label-based `runtime-agent` pools (e.g., `gpu`, `high-mem`, `region`) with failover scheduling policies.
-  - **Automated Backup & Chaos Testing**: Scheduled PostgreSQL/ClickHouse snapshots and automated fault-injection suites.
+  - [ ] **DLQ Inspection & Replay UI**: Dashboard views for dead `outbox_events` and exhausted jobs with payload inspection and audited one-click redrive.
+  - [ ] **Node Pools & Affinity**: Label-based `runtime-agent` pools (e.g., `gpu`, `high-mem`, `region`) with failover scheduling policies.
+  - [ ] **Automated Backup & Chaos Testing**: Scheduled PostgreSQL/ClickHouse snapshots and automated fault-injection suites.
 
 ---
 

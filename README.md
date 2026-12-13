@@ -1,15 +1,15 @@
-# Chronoverse
+# Chronoverse (`distributed-job-scheduler-and-orchestrator`)
 
 ![chronoverse](./.github/assets/chronoverse.png)
 
 **Distributed job scheduler and orchestrator for your own infrastructure.**
 
-Chronoverse runs scheduled and manual workflows across a Docker-backed execution
-fleet. It combines an HTTP dashboard/API, gRPC microservices, Kafka workers,
-transactional persistence, retained/searchable job logs, notifications, and
-analytics into one self-hosted stack.
+Chronoverse (`distributed-job-scheduler-and-orchestrator`) runs scheduled and manual workflows across a Docker-backed execution fleet. It combines an HTTP dashboard/API, gRPC microservices, Kafka workers, transactional persistence, retained/searchable job logs, notifications, and analytics into one self-hosted stack.
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.27.4-00ADD8?logo=go&logoColor=white)](go.mod)
+[![Next.js](https://img.shields.io/badge/Next.js-16.4.6-000000?logo=next.js&logoColor=white)](dashboard/package.json)
+[![Author](https://img.shields.io/badge/Author-kevingeorge-6366F1)](#author)
 
 **[Website](https://hitesh22rana.github.io/chronoverse/)** · **[Documentation](https://hitesh22rana.github.io/chronoverse/docs/)** · **[API reference](https://hitesh22rana.github.io/chronoverse/docs/api/reference/)**
 
@@ -31,20 +31,111 @@ analytics into one self-hosted stack.
 
 ## Architecture
 
-Chronoverse uses a message-driven microservice architecture:
+Chronoverse uses a message-driven microservice architecture with strict separation between transport, domain services, transactional persistence, asynchronous workers, and isolated container runtimes:
 
-- **HTTP server** exposes the public REST API and mediates browser sessions, CSRF checks, and gRPC calls.
+```mermaid
+flowchart TB
+  subgraph Edge["Edge & UI Plane"]
+    Browser["Browser / External Client"]
+    Nginx["Nginx Ingress (Prod)"]
+    Dashboard["Next.js Dashboard (:3001 / :3000)"]
+    HTTP["HTTP API Gateway (:8080)"]
+  end
+
+  subgraph Services["Domain gRPC Services (:50051–:50055)"]
+    UsersSvc["users-service"]
+    WorkflowsSvc["workflows-service"]
+    JobsSvc["jobs-service"]
+    NotifSvc["notifications-service"]
+    AnalyticsSvc["analytics-service"]
+  end
+
+  subgraph Data["Data & Messaging Plane"]
+    PgBouncer["PgBouncer"]
+    PG[("PostgreSQL 18\n(State, Leases, Outbox)")]
+    Redis[("Redis 8\n(Sessions, Pub/Sub, Locks)")]
+    Kafka[("Kafka\n(workflows, jobs, job_logs, analytics)")]
+    CH[("ClickHouse 26\n(Retained Logs)")]
+    Meili[("Meilisearch\n(Log Search Index)")]
+  end
+
+  subgraph Workers["Worker Plane"]
+    Outbox["outbox-relay"]
+    Sched["scheduling-worker"]
+    WfWorker["workflow-worker"]
+    ExecWorker["execution-worker"]
+    LogsProc["joblogs-processor"]
+    AnalyticsProc["analytics-processor"]
+  end
+
+  subgraph Runtime["Runtime Plane (Per Docker Node)"]
+    Agent["runtime-agent"]
+    Proxy["docker-proxy (mTLS :2376)"]
+    Firewall["workload-firewall (iptables/nft)"]
+    Docker["Docker Engine"]
+  end
+
+  subgraph Obs["Observability Plane"]
+    LGTM["Grafana OTEL LGTM (:4317 / :3000)"]
+  end
+
+  Browser --> Nginx
+  Nginx --> Dashboard
+  Nginx --> HTTP
+  Dashboard --> HTTP
+
+  HTTP -->|mTLS + Ed25519 JWT| UsersSvc
+  HTTP -->|mTLS + Ed25519 JWT| WorkflowsSvc
+  HTTP -->|mTLS + Ed25519 JWT| JobsSvc
+  HTTP -->|mTLS + Ed25519 JWT| NotifSvc
+  HTTP -->|mTLS + Ed25519 JWT| AnalyticsSvc
+
+  UsersSvc & WorkflowsSvc & JobsSvc & NotifSvc & AnalyticsSvc --> PgBouncer --> PG
+  HTTP & JobsSvc & WfWorker & ExecWorker --> Redis
+
+  Outbox -->|Polls & Leases| PG
+  Outbox -->|Publishes| Kafka
+  Sched -->|Scans Due Workflows| PG
+  Sched -->|ScheduleJob| JobsSvc
+
+  Kafka --> WfWorker & ExecWorker & LogsProc & AnalyticsProc
+  WfWorker & ExecWorker -->|mTLS| Proxy --> Docker
+  Agent -->|Health & Capacity| PG
+  Agent -->|Health Check| Proxy
+  Firewall -.->|Isolates Workload Bridge| Docker
+
+  LogsProc --> CH & Meili
+  AnalyticsProc --> PG
+
+  HTTP & Services & Workers -.->|OTLP gRPC| LGTM
+```
+
+- **HTTP server** exposes the public REST API and mediates browser sessions, CSRF checks, SSE live log streaming, and gRPC calls.
 - **gRPC services** own user, workflow, job, notification, and analytics domains.
-- **Kafka topics** carry workflow, job, log, and analytics events between workers.
-- **PostgreSQL** stores transactional state, analytics, leases, runtime ownership, idempotency records, and outbox events.
+- **Kafka topics** (`workflows`, `jobs`, `job_logs`, `analytics`) carry asynchronous events between workers with explicit topic provisioning.
+- **PostgreSQL** (behind **PgBouncer** in Kubernetes production) stores transactional state, analytics, durable leases, runtime ownership, idempotency records, and outbox events.
 - **ClickHouse** stores retained job logs.
 - **Redis** stores HTTP sessions and supports live log pub/sub, workflow lifecycle locks, and runtime-node-scoped image pull locks.
-- **Meilisearch** indexes retained job logs for search.
-- **Runtime agent + Docker socket proxy** register Docker-capable nodes and expose the node-local Docker API without mounting the Docker socket directly into workers.
-- **LGTM** provides local OpenTelemetry collection and dashboards.
+- **Meilisearch** indexes retained job logs for full-text search.
+- **Runtime agent + Docker socket proxy** register Docker-capable nodes and expose the node-local mTLS Docker API with certificate-role ACLs without mounting the Docker socket directly into workers.
+- **Workload firewall** enforces `DOCKER-USER` and `INPUT` iptables/nftables isolation so containerized workloads can reach public internet/DNS while being blocked from host, private RFC 1918, metadata, and cluster CIDRs.
+- **LGTM** provides OpenTelemetry collection, metrics, traces, logs, and pre-provisioned Grafana dashboards.
 
 For the full event flow and replay-safety model, see the
 [engineering documentation](https://hitesh22rana.github.io/chronoverse/docs/engineering/architecture/).
+
+## Tech Stack
+
+| Layer | Technologies |
+| --- | --- |
+| **Backend & Services** | Go `1.27.4`, gRPC (`google.golang.org/grpc`), Protocol Buffers (`buf`), `golang-jwt/jwt/v5` (Ed25519), `envconfig`, `uber/zap` |
+| **Frontend Dashboard** | Next.js `16.4.6`, React `19.3.1`, TypeScript `6.0.3`, Tailwind CSS `4.3.5`, Radix UI, TanStack React Query, Recharts, React Virtuoso |
+| **Documentation Site** | Next.js `16.4.6`, MDX (`@mdx-js/mdx`), Shiki, Fuse.js, OpenAPI `3.1.0` (`swagger-parser`) |
+| **Databases & Search** | PostgreSQL `18.6` (`pgx/v5`, `golang-migrate`), PgBouncer, ClickHouse `26.9` (`clickhouse-go/v2`), Redis `8.10` (`go-redis/v9`), Meilisearch (`meilisearch-go`) |
+| **Messaging & Streaming** | Apache Kafka (`twmb/franz-go`), Transactional Outbox Pattern, Server-Sent Events (SSE) |
+| **Container Runtime & Security** | Docker Engine SDK (`moby/moby`), `docker-proxy` (mTLS + role ACLs), `iptables`/`ip6tables` workload firewall, CSRF HMAC, AES-GCM encrypted cookies |
+| **Observability** | OpenTelemetry Go (`otelgrpc`, `otelhttp`, `otelpgx`, `redisotel`, `otelzap`), Grafana OTEL LGTM stack |
+| **Deployment & Testing** | Docker Compose (`compose.dev.yaml`, `compose.prod.yaml`), Kubernetes + Kustomize, KEDA (Kafka-lag autoscaling), Testcontainers, Vitest, `golangci-lint` |
 
 ## Components
 
@@ -284,6 +375,38 @@ and validation.
 3. Make the change with tests and documentation where relevant.
 4. Run the applicable checks.
 5. Open a pull request.
+
+## Milestones & Roadmap
+
+### Completed Milestones
+
+- **Phase 1 — Core Distributed Scheduling & Replay-Safe Execution**
+  - Implemented 5 gRPC domain services (`users`, `workflows`, `jobs`, `notifications`, `analytics`) and HTTP gateway (`server`).
+  - Built transactional outbox relay (`outbox-relay`), durable job leases, idempotency keys, workflow generations, and deterministic event deduplication.
+  - Added `HEARTBEAT` and `CONTAINER` workflow kinds with live SSE log streaming, ClickHouse retention, and Meilisearch log search.
+- **Phase 2 — Multi-Node Runtime Plane, Security & Production Topology**
+  - Added `runtime-agent`, mTLS `docker-proxy` with per-role certificate ACLs, and `workload-firewall` network isolation.
+  - Hardened production secrets, Ed25519 service JWTs, CSRF HMAC verification, and OpenTelemetry instrumentation to Grafana LGTM.
+  - Delivered Docker Compose (dev/prod) and Kubernetes Kustomize overlays (local/production) with PgBouncer and KEDA Kafka-lag autoscaling.
+
+### Upcoming Roadmap
+
+- **Phase 3 — Advanced Orchestration & Scheduling**
+  - Full cron expression & timezone-aware scheduling alongside interval schedules.
+  - Multi-step DAG workflows with parent/child job dependencies, conditional branching, and artifact passing.
+  - Per-workflow CPU, memory, and execution timeout quotas enforced at runtime.
+- **Phase 4 — Enterprise Multi-Tenancy & Extensibility**
+  - Organization/workspace isolation, Role-Based Access Control (RBAC), and scoped API keys for CI/CD integrations.
+  - Pluggable webhook, Slack, PagerDuty, and email alert channels for job lifecycle events.
+  - Encrypted secret store for injecting runtime environment variables into `CONTAINER` workflows.
+- **Phase 5 — High-Scale Resilience & Federation**
+  - Dead-letter queue (DLQ) inspection and one-click replay UI in the dashboard.
+  - Multi-region runtime pools with affinity/anti-affinity scheduling policies.
+  - Automated backup/restore operators and chaos-tested failover runbooks.
+
+## Author
+
+- **kevingeorge** — Project: `distributed-job-scheduler-and-orchestrator` (Chronoverse)
 
 ## License
 

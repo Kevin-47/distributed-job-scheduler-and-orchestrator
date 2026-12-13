@@ -1,6 +1,8 @@
 {
   "name": "static",
   "version": "0.1.0",
+  "description": "Documentation site for distributed-job-scheduler-and-orchestrator (Chronoverse)",
+  "author": "kevingeorge",
   "private": true,
   "type": "module",
   "overrides": {

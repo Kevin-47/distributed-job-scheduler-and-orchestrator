@@ -60,6 +60,8 @@ RUN apk --no-cache upgrade ca-certificates-bundle && \
 
 USER app
 
+LABEL org.opencontainers.image.title="distributed-job-scheduler-and-orchestrator"
+LABEL org.opencontainers.image.authors="kevingeorge"
 LABEL org.opencontainers.image.source="https://github.com/hitesh22rana/chronoverse"
 LABEL org.opencontainers.image.description="Chronoverse ${NAME}"
 LABEL org.opencontainers.image.licenses="MIT"

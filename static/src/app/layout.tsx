@@ -30,6 +30,8 @@ const CONTENT_SECURITY_POLICY = [
 
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
+  applicationName: "distributed-job-scheduler-and-orchestrator",
+  authors: [{ name: "kevingeorge" }],
   title: { default: "Chronoverse · Distributed scheduler and orchestrator", template: "%s · Chronoverse" },
   description: "A self-hosted distributed scheduler for heartbeat checks and container workloads with replay-safe execution, searchable logs, and full observability.",
   alternates: { canonical: sitePageUrl() },

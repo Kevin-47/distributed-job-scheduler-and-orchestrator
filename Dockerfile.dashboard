@@ -50,4 +50,9 @@ USER nextjs
 
 EXPOSE 3000
 
+LABEL org.opencontainers.image.title="distributed-job-scheduler-and-orchestrator-dashboard"
+LABEL org.opencontainers.image.authors="kevingeorge"
+LABEL org.opencontainers.image.description="Dashboard for Chronoverse (distributed-job-scheduler-and-orchestrator)"
+LABEL org.opencontainers.image.licenses="MIT"
+
 CMD ["node", "server.js"]

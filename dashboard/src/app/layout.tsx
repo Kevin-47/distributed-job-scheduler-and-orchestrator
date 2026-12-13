@@ -23,8 +23,10 @@ const fontHeading = FontPoppins({
 })
 
 export const metadata: Metadata = {
+  applicationName: "distributed-job-scheduler-and-orchestrator",
   title: "Chronoverse - Distributed Task Scheduler & Orchestrator",
-  description: "Dashboard for Chronoverse, a distributed task scheduler and orchestrator."
+  description: "Dashboard for Chronoverse (distributed-job-scheduler-and-orchestrator), a distributed task scheduler and orchestrator.",
+  authors: [{ name: "kevingeorge" }],
 };
 
 export default function RootLayout({

@@ -1,6 +1,8 @@
 {
   "name": "dashboard",
   "version": "0.1.0",
+  "description": "Dashboard for distributed-job-scheduler-and-orchestrator (Chronoverse)",
+  "author": "kevingeorge",
   "private": true,
   "overrides": {
     "postcss": "8.5.32",

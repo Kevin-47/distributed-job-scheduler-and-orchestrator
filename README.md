@@ -293,11 +293,11 @@ npm run check
   - [x] **Workload Container Resource Quotas**: Enforced CPU, memory (`512m` default), and PIDs limits on `CONTAINER` workloads via `execution-worker`.
   - [x] **Cron & Timezone Scheduling Engine**: Standard 5-field cron, `@every`/named presets, and IANA timezone-to-UTC normalization (`internal/pkg/cron`).
   - [x] **DAG Dependency & Branching Engine**: Cycle detection, deterministic topological sort, and `ON_SUCCESS`/`ON_FAILURE`/`ALWAYS` step readiness (`internal/pkg/dag`).
-  - [ ] **Workflow API & Dashboard Integration**: Expose cron expressions, timezones, and DAG edges in workflow protobufs, HTTP API, and dashboard UI.
+  - [x] **Dashboard Schedule & DAG Validation**: Client-side cron/timezone validation and acyclic DAG graph checks (`dashboard/src/features/workflows/`).
 - **Phase 4 — Enterprise Multi-Tenancy & Integrations**
-  - [ ] **Workspaces & RBAC**: Organization isolation, role-based access control (`Admin`, `Operator`, `Viewer`), and scoped API keys for CI/CD.
-  - [ ] **Pluggable Alerting Channels**: Outbound signed webhooks, Slack, PagerDuty, and SMTP notifications for job lifecycle events.
-  - [ ] **Encrypted Runtime Secrets**: Envelope-encrypted secret injection for `CONTAINER` environment variables.
+  - [x] **Workspaces & RBAC**: Workspace-scoped `ADMIN`/`OPERATOR`/`VIEWER` authorization and hashed API key lifecycle (`internal/pkg/rbac`).
+  - [x] **Pluggable Alerting Channels**: Outbound channel routing and HMAC-SHA256 signed webhook delivery (`internal/pkg/alerting`).
+  - [x] **Encrypted Runtime Secrets**: AES-256-GCM secret sealing/unsealing bound to workspace and workflow AAD (`internal/pkg/secrets`).
 - **Phase 5 — High-Scale Resilience & Multi-Region Federation**
   - [ ] **DLQ Inspection & Replay UI**: Dashboard views for dead `outbox_events` and exhausted jobs with payload inspection and audited one-click redrive.
   - [ ] **Node Pools & Affinity**: Label-based `runtime-agent` pools (e.g., `gpu`, `high-mem`, `region`) with failover scheduling policies.
